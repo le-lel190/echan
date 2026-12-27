@@ -9,7 +9,8 @@ export const REDACTED = '[REDACTED]';
 /** LLM token-count/limit field names that contain "token" but are not secrets when numeric. */
 const TOKEN_COUNT_KEY =
   /(?:^|_)(?:max|min|total|input|output|prompt|completion|cached|cache|context|thinking|reasoning)_tokens$|^tokens?_(?:count|limit|budget|used|usage)$/i;
-const NUMERIC_VALUE = /^\d+(?:[._]\d+)*[.!?;:]?$/;
+// Closing punctuation and common attached Japanese endings are outside the count.
+const NUMERIC_VALUE = /^\d+(?:[._]\d+)*(?:です|でした)?[\p{Pe}\p{Pf}.!?;:。！？]*$/u;
 
 /**
  * @param {string} name
@@ -77,13 +78,18 @@ function assignmentPattern(name) {
   // Match the entire opening run, then the same delimiter or the end of the line.
   const span = /(?<ticks>`+)(?!`)([^\r\n]*?)(?:(?<!`)\k<ticks>(?!`)|(?=[\r\n]|$))/;
   // A trailing '=' or '==' can be padding on part of a comma-containing value.
-  const nextField = `["'「」『』“”‘’]?(?:${BASE_NAME.source}|${EXTRA_NAME.source})["'「」『』“”‘’]?\\s*[:=：＝]`;
+  const field = `["'「」『』“”‘’]?(?:${BASE_NAME.source}|${EXTRA_NAME.source})["'「」『』“”‘’]?`;
+  const nextField = `${field}\\s*[:=：＝]`;
+  // A joined value such as token=abc== remains a single value. With
+  // whitespace around the inner separator, match the nested field itself.
+  const nested = `${field}(?:\\s+[:=：＝]|[:=：＝]\\s)\\s*\\S`;
   const prose = /[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|$/u;
   // A native closing scope belongs to the dialogue, not the value.
   const atom = /(?!<\/(?:soft|whisper|slow|fast|forceful|emphasis|stress)>)[^\s`、。，,]/;
   const bare = `(?:${atom.source}|,(?!${prose.source}|${nextField}))+`;
   return new RegExp(
-    `(${name.source})${separator.source}(${quoted.source}|${span.source}|${bare})`,
+    // Leave nested labels (e.g. "secret: PIN = ...") for their own value rule.
+    `(${name.source})${separator.source}(?!${nested})(${quoted.source}|${span.source}|${bare})`,
     'giu'
   );
 }

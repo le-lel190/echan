@@ -77,8 +77,9 @@ const LEGACY_RULES = [
     replace: (match, scheme, creds) => (creds.includes(REDACTED) ? match : `${scheme}${REDACTED}@`),
   },
   {
+    // Whitespace-separated nested fields now protect the inner value.
     pattern:
-      /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY|ACCESS_KEY)[A-Za-z0-9_]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|<[^>\n]*>|[^\s`、。，,]+)/gi,
+      /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY|ACCESS_KEY)[A-Za-z0-9_]*)(["']?\s*[=:]\s*)(?!["']?\w*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY|ACCESS_KEY)\w*["']?(?:\s+[:=]|[:=]\s)\s*\S)("[^"]*"|'[^']*'|<[^>\n]*>|[^\s`、。，,]+)/gi,
     replace: (match, name, separator, value) =>
       legacyIsNumericTokenCount(name, value) || legacyIsReference(value)
         ? match

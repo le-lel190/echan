@@ -51,7 +51,7 @@ function stripEmphasis(text) {
           while (
             end !== -1 &&
             (/\s/.test(line[end - 1]) ||
-              (mark.startsWith('_') && /[\p{L}\p{N}_]/u.test(line[end + mark.length] ?? '')))
+              (mark.startsWith('_') && /[a-z0-9_]/i.test(line[end + mark.length] ?? '')))
           )
             end = line.indexOf(mark, end + 1);
           if (end === -1) {
@@ -204,6 +204,9 @@ function unwrapHtmlLabels(text) {
   });
 }
 
+// Consume the whole code span, including shorter backtick runs in its value.
+const CODE_SPAN = /(?<!`)(`+)(?!`)([^\r\n]*?)(?:(?<!`)\1(?!`)|(?=[\r\n]|$))/g;
+
 /** Unwrap assignment labels before code, HTML or links can discard the key.
  * Leave ordinary code spans intact so backticks around values stay paired.
  * @param {string} text
@@ -228,10 +231,12 @@ function normalizeLabels(text) {
   const keyed = text.replace(
     /(?<![\w*~])([*_~]{1,3})(["'「」『』“”‘’]?[a-z0-9][\w-]*?["'「」『』“”‘’]?)(?:\1\s*([:=：＝])|([:=：＝])[ \t]*\1)/gi,
     (match, _mark, key, outside, inside) =>
-      isSecretLabel(key + '=') ? key + (outside ?? inside) : match
+      isSecretLabel(key + '=') || /^authorization$/i.test(key) ? key + (outside ?? inside) : match
   );
   const linked = mapLinks(
-    keyed.replace(/(?<!`)`+([^`\n]+)`+/g, format),
+    keyed.replace(CODE_SPAN, (match, _ticks, code, offset, input) =>
+      format(match, code, offset, input)
+    ),
     (match, label, offset, input) =>
       assignedKey(input, offset) ? REDACTED : format(match, label, offset, input)
   ).replace(/\[([^[\]\n]+)\]/g, format);
@@ -239,22 +244,19 @@ function normalizeLabels(text) {
     .replace(/(?<![\w-])([\w-]+)(?:[ \t]*\[[^[\]\n]+\])+[ \t]*(?=[:=：＝])/g, (match, key) =>
       isSecretLabel(key + '=') ? key : match
     )
-    .replace(
-      /(?<![\w-])(["'「」『』“”‘’]?[\w-]+["'「」『』“”‘’]?\s*[:=：＝])((?:[ \t]*\[[^[\]\n]+\])+)/g,
-      (match, key, events) =>
-        isSecretLabel(key)
-          ? key +
-            events.replace(/\[[^[\]\n]+\]/g, (/** @type {string} */ tag) =>
-              DELIVERY_EVENTS.has(tag) ? '' : tag
-            )
-          : match
+    .replace(/(?:\[[^[\]\n]+\][ \t]*)+/g, (events, offset, input) =>
+      assignedKey(input, offset)
+        ? events.replace(/\[[^[\]\n]+\]/g, (/** @type {string} */ tag) =>
+            DELIVERY_EVENTS.has(tag) ? '' : tag
+          )
+        : events
     );
   // A link or code span may be a complete multiword value. Check after
   // unwrapping labels and events, when its key is finally visible.
   const values = mapLinks(labels, (match, _label, offset, input) =>
     assignedKey(input, offset) ? REDACTED : match
   );
-  return values.replace(/(?<!`)`+([^`\n]+)`+/g, (match, code, offset, input) => {
+  return values.replace(CODE_SPAN, (match, _ticks, code, offset, input) => {
     const key = assignedKey(input, offset);
     return key && !isNumericTokenCount(key, code) ? REDACTED : match;
   });
@@ -264,7 +266,7 @@ function normalizeLabels(text) {
  * ordinary Japanese dialogue and native delivery markup alone.
  * @param {string} text */
 function decoratedAssignment(text) {
-  return /[:=：＝]/.test(text) && /[<[`*_~]/.test(text);
+  return /[:=：＝]|\bbearer\s/i.test(text) && /[<[`*_~]/.test(text);
 }
 
 /** Normalize before the hook's first redaction too, since the dialogue box
