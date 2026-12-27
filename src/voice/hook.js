@@ -29,7 +29,7 @@ import { redactReply, toSpeech } from './speech.js';
  *     session_id?: unknown,
  *   },
  * }} HookInput
- * @typedef {{ requests: string[], reply?: string, clean?: boolean, harness: string, progress?: boolean, tags?: (string | null)[], cue?: string | null, english?: boolean }} Job
+ * @typedef {{ requests: string[], reply?: string, clean?: boolean, harness: string, progress?: boolean, tags?: (string | null)[], cue?: string | null }} Job
  * @typedef {{ id: string, text: string }} ProgressNote
  * @typedef {{ lastId?: string, lastAt?: number }} ProgressState
  */
@@ -243,7 +243,7 @@ export function progressOf(input) {
 
 /**
  * @param {HookInput} input the plugin's stop event
- * @param {{ maxChars: number, chunkChars: number, port: number, english?: boolean }} config
+ * @param {{ maxChars: number, chunkChars: number, port: number, language?: import("./config.js").VoiceLanguage }} config
  * @param {{
  *   up: (port: number) => Promise<boolean>,
  *   start: (job: Job) => void,
@@ -256,7 +256,7 @@ export async function handleStop(input, config, deps) {
   }
   const reply = replyOf(input);
   if (!reply) return { spoken: false, reason: 'no reply' };
-  const redacted = redactReply(reply, config.english);
+  const redacted = redactReply(reply, config.language === 'en' || config.language === 'zh');
   const clean = redacted === reply;
   const requests = toSpeech(reply, config, { clean });
   if (requests.length === 0) return { spoken: false, reason: 'nothing to speak' };
@@ -277,7 +277,7 @@ export async function handleStop(input, config, deps) {
  * @param {HookInput} input
  * @param {{
  *   chunkChars: number,
- *   english?: boolean,
+ *   language?: import("./config.js").VoiceLanguage,
  *   progress?: { enabled: boolean, cooldownMs: number, skipWhilePlaying: boolean, maxChars: number },
  * }} config
  * @param {{
@@ -302,14 +302,14 @@ export function selectProgress(input, config, deps) {
   const session = input.session ?? String(input.raw?.conversationId ?? input.raw?.session_id ?? '');
   const key = session ? `${session}:${note.id}` : note.id;
   if (prev.lastId === key) return { ok: false, reason: 'already spoken' };
-  const redacted = redactReply(note.text, config.english);
+  const redacted = redactReply(note.text, config.language === 'en' || config.language === 'zh');
   const clean = redacted === note.text;
   const requests = toSpeech(
     note.text,
     {
       maxChars: prog.maxChars,
       chunkChars: config.chunkChars,
-      english: config.english,
+      language: config.language,
     },
     { clean }
   );

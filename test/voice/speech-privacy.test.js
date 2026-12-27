@@ -75,7 +75,7 @@ test('a redaction marker is only a reference when complete', () => {
 test('keeps native dialogue while masking a decorated assignment in a scope', () => {
   const result = sayLine(
     '[soft inhale]<slow>日本語。<strong>password:</strong> sampleValue 次だよ。</slow>',
-    voice()
+    voice('irodori-tts-v5-pdd2', false)
   );
   expect(result.ok).toBe(true);
   expect(JSON.stringify(result)).not.toContain('sampleValue');

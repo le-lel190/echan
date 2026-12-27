@@ -26,13 +26,15 @@ import { needsSpoken, spokenParts } from './spoken.js';
 import { DRAMA_TAGS } from './drama-tags.js';
 import {
   balanceScopes,
-  englishProse,
-  englishScript,
+  directScript,
   DELIVERY_EVENTS,
   hasLinkTarget,
   scriptRequests,
   V5_SCOPED_TAGS,
 } from './speech.js';
+import { checkMandarin } from './mandarin-asr.js';
+import { mandarinMood } from './vox.js';
+import { englishWords, figures } from './english-asr.js';
 import { englishTake, stopEnglish } from './english.js';
 import { pickTags, rulesTag } from './tag.js';
 import { engineErrorDetail, wavFile } from './voice.js';
@@ -279,7 +281,30 @@ const hasSpeech = (text) => /[\p{L}\p{N}]/u.test(text.replace(UNSPOKEN, ''));
  * @param {string} input
  */
 function englishSentences(input) {
-  return input.split(/(?<!\b(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr)\.)(?<=[.!?]["'”’)\]]*)\s+/iu);
+  return input.split(/(?<!\b(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr|[a-z]\.[a-z])\.)(?<=[.!?]["'”’)\]]*)\s+/iu);
+}
+
+/**
+ * Start playback while the rest of an automatic reply is still rendering.
+ * Prefer complete sentences. Avoid tiny prompts that destabilize Kitten.
+ * @param {string[]} requests @param {number} target
+ */
+function firstEnglishSentence(requests, target) {
+  const first = requests[0];
+  if (!first || !target || first.length <= target) return requests;
+  const sentences = englishSentences(first);
+  let head = sentences.shift() ?? '';
+  // Avoid a cut after an initial, while QA still verifies "plan B."
+  while ((head.length < 16 || /\b[a-z]\.$/i.test(head)) && sentences.length)
+    head += ' ' + sentences.shift();
+  // A full English sentence can take several seconds. For long compound
+  // sentences, start at a natural pause, never inside a number or a list.
+  const clause =
+    head.length >= 68 &&
+    head.match(/^(.{22,64}?,)\s+((?:and|but|so|while|then|because|yet)\s+.{14,})$/i);
+  if (clause) return [clause[1], [clause[2], ...sentences].join(' '), ...requests.slice(1)];
+  const rest = sentences.join(' ');
+  return rest.length >= 12 ? [head, rest, ...requests.slice(1)] : requests;
 }
 
 /**
@@ -290,8 +315,12 @@ function englishSentences(input) {
  * @param {string} input
  * @returns {string[] | null}
  */
-function retryPieces(input, english = false) {
-  const raw = english ? englishSentences(input) : (input.match(/[^。！？!?]+[。！？!?]*/g) ?? []);
+function retryPieces(input, english = false, mandarin = false) {
+  const raw = english
+    ? englishSentences(input)
+    : mandarin
+      ? (input.match(/[^。！？!?]+(?:[。！？!?]+[」』）)】］\]”’"']*)?/gu) ?? [])
+      : (input.match(/[^。！？!?]+[。！？!?]*/g) ?? []);
   if (raw.length <= 1) return null;
   const pieces = balanceScopes(raw);
   return pieces.length > 1 ? pieces : null;
@@ -310,6 +339,12 @@ export function heardCoverage(input, heard) {
   return Math.min(1, spokenChars(heard).length / want);
 }
 
+/** Compare Chinese in a common script, keeping the original text for display.
+ * @param {string} input @param {string} heard @param {number} minCoverage */
+export function heardMandarin(input, heard, minCoverage) {
+  return checkMandarin(input.replace(UNSPOKEN, ''), heard.replace(UNSPOKEN, ''), minCoverage);
+}
+
 /**
  * Whether a transcript holds every sentence of the request:
  * 1. The last two kana of each sentence must appear, in order (catches early EOS).
@@ -324,22 +359,13 @@ export function heardAll(input, heard, minCoverage = DEFAULT_ASR_MIN_COVERAGE, e
   if (english) {
     // Reject dropped endings, allowing punctuation, contractions and ASR
     // spelling variants of the name used in the reference.
-    const words = (/** @type {string} */ s) =>
-      s
-        .replace(UNSPOKEN, '')
-        .normalize('NFKD')
-        .replace(/\p{M}/gu, '')
-        .toLowerCase()
-        .replace(/\bit['’]s\b/g, 'it is')
-        .replace(/['’]/g, '')
-        .replace(/\bshino[whb]?\b/g, 'shino')
-        .match(/[a-z0-9]+/g) ?? [];
-    /** @type {string[]} */
+    const words = (/** @type {string} */ s) => englishWords(s.replace(UNSPOKEN, ''));
     const got = words(heard);
     const expected = words(input);
     if (!got.length || got.join('').length < expected.join('').length * minCoverage) return false;
+    if (figures(expected) !== figures(got)) return false;
     let next = 0;
-    // Require every occurrence of sentence-ending words, in order. A
+    // Require every occurrence of sentence-ending words in order. A
     // later "wait" in "Wait. We cannot wait..." cannot cover both.
     const tails = new Set(englishSentences(input).map((sentence) => words(sentence).at(-1)));
     for (const word of expected) {
@@ -395,6 +421,8 @@ function scoreTake(input, take, cut, heard, heardOk) {
  *   fadeMs?: number,
  *   verifyTakes: boolean,
  *   english?: boolean,
+ *   mandarin?: boolean,
+ *   automaticEnglish?: boolean,
  *   tailCheck?: boolean,
  *   asrMinCoverage?: number,
  *   transcribe?: (pcm: Buffer, rate: number) => Promise<string | null>,
@@ -402,6 +430,17 @@ function scoreTake(input, take, cut, heard, heardOk) {
  *   log?: (line: string) => void,
  * }} SpeakDeps
  */
+
+// Vox can occasionally produce long near-silence with a few isolated clicks.
+// Require at least 10 ms of samples above the same floor used for trimming.
+/** @param {Buffer} pcm @param {number} rate */
+function audible(pcm, rate) {
+  let loud = 0;
+  for (let i = 0; i + 1 < pcm.length; i += 2) {
+    if (Math.abs(pcm.readInt16LE(i)) >= 120 && ++loud >= rate / 100) return true;
+  }
+  return false;
+}
 
 /**
  * Make one request, check every attempt (including the final retry), split
@@ -412,7 +451,7 @@ function scoreTake(input, take, cut, heard, heardOk) {
  * @param {SpeakDeps} deps
  * @param {(line: string) => void} log
  */
-async function speakOne(text, tag, deps, log) {
+async function speakOne(text, tag, deps, log, splitRetry = false) {
   const input = (tag ?? '') + text;
   const alive = deps.isAlive ?? (() => true);
   if (!alive()) return;
@@ -424,10 +463,14 @@ async function speakOne(text, tag, deps, log) {
 
   for (let attempt = 0; attempt <= (deps.verifyTakes ? MAX_RETRIES : 0); attempt++) {
     if (!alive()) return;
-    const seed = attempt === 0 ? undefined : Math.floor(Math.random() * 2 ** 31);
+    const seed = attempt === 0 && !splitRetry ? undefined : Math.floor(Math.random() * 2 ** 31);
     const take = await deps.synth(input, seed);
     if (!alive()) return;
 
+    if (deps.mandarin && !audible(take.pcm, take.rate)) {
+      log('silent Mandarin take, attempt ' + (attempt + 1));
+      continue;
+    }
     if (!deps.verifyTakes) {
       bestTake = take;
       break;
@@ -447,7 +490,12 @@ async function speakOne(text, tag, deps, log) {
     } else if (deps.transcribe) {
       heard = await deps.transcribe(take.pcm, take.rate);
       if (!alive()) return;
-      if (heard !== null && !heardAll(input, heard, minCoverage, deps.english)) {
+      if (
+        heard !== null &&
+        !(deps.mandarin
+          ? heardMandarin(input, heard, minCoverage)
+          : heardAll(input, heard, minCoverage, deps.english))
+      ) {
         heardOk = false;
         log(
           `take lost words (cov ${(heardCoverage(input, heard) * 100).toFixed(0)}%, heard "${heard}"), attempt ${attempt + 1}: ${input}`
@@ -465,18 +513,21 @@ async function speakOne(text, tag, deps, log) {
     // A joined request is remade one sentence at a time on its first failure:
     // the first short take is ready quickly, avoiding long retry silence.
     if (attempt < MAX_RETRIES) {
-      const pieces = retryPieces(text, deps.english);
+      const pieces = retryPieces(text, deps.english, deps.mandarin);
       if (pieces) {
         for (const piece of pieces) {
           if (!alive()) return;
-          await speakOne(piece, tag, deps, log);
+          // Remade Kitten sentences are still retries. Supplying a seed
+          // selects stable sampling and bypasses accelerated decoding.
+          await speakOne(piece, tag, deps, log, deps.automaticEnglish);
         }
         return;
       }
     }
   }
 
-  if (!bestTake || !alive()) return;
+  if (!alive()) return;
+  if (!bestTake) throw Error('no audible take');
   const audio = fadeMs > 0 ? polishPcm(bestTake.pcm, bestTake.rate, fadeMs) : bestTake.pcm;
   if (!audio.length) throw new Error('engine returned empty audio');
   // The line (with its tag) starts where this take starts: the avatar shows it then.
@@ -679,12 +730,40 @@ export const isV5FreeTag = (tag) => tag.length <= 60 && V5_FREE_TAG.test(tag);
  *
  * @param {string} text
  * @param {import('./config.js').VoiceConfig} config
- * @returns {{ ok: true, requests: string[], tag: string | null, english?: boolean } | { ok: false, error: string, fix: string }}
+ * @returns {{ ok: true, requests: string[], tag: string | null } | { ok: false, error: string, fix: string }}
  */
 export function sayLine(text, config) {
   text = text.trim();
   const first = text.match(LEADING_TAG)?.[0] ?? null;
-  const lead = config.english && first && hasLinkTarget(text, first.length) ? null : first;
+  const lead =
+    config.language !== 'ja' && first && hasLinkTarget(text, first.length) ? null : first;
+  if (config.language !== 'ja') {
+    // English and Mandarin never interpret the inactive Japanese model's free tags.
+    const directTag = (/** @type {string} */ candidate) =>
+      Object.hasOwn(STYLE_DEFAULTS.tags, candidate) || DELIVERY_EVENTS.has(candidate);
+    const tag =
+      lead === '[whisper]' || lead === '[whispers]'
+        ? '[囁き]'
+        : lead === '[gentle]'
+          ? '[優しく]'
+          : lead;
+    const supported = tag && Object.hasOwn(STYLE_DEFAULTS.tags, tag);
+    if (tag && !directTag(tag)) {
+      return {
+        ok: false,
+        error: 'unknown voice tag ' + tag,
+        fix: 'use [whisper], [gentle] or an E-chan tag',
+      };
+    }
+    const requests = directScript(
+      lead ? text.slice(lead.length).trimStart() : text,
+      directTag,
+      config.language
+    );
+    if (!requests.length)
+      return { ok: false, error: 'nothing to speak', fix: 'give a spoken line' };
+    return { ok: true, requests, tag: supported ? tag : null };
+  }
   const v5 = config.engine === 'irodori' && irodoriVersion(config.model) === 5;
   const mapping = config.irodori[irodoriVersion(config.model) === 5 ? 'tagMap' : 'tagEmoji'];
   const allowed =
@@ -698,38 +777,6 @@ export function sayLine(text, config) {
     (v5 && isV5FreeTag(candidate)) || (config.engine === 'drama' && DRAMA_TAGS.has(candidate));
   /** @param {string} candidate */
   const isTag = (candidate) => nativeTag(candidate) || allowed.includes(candidate);
-  const englishTag =
-    lead === '[whisper]' || lead === '[whispers]'
-      ? '[囁き]'
-      : lead === '[gentle]'
-        ? '[優しく]'
-        : lead;
-  const native = lead && isTag(lead) && !Object.hasOwn(STYLE_DEFAULTS.tags, englishTag ?? '');
-  if (config.english && !native) {
-    // Preserve v5 event dialogue during detection even on older models,
-    // where the Japanese parser may otherwise treat it as link syntax.
-    const requests = englishScript(
-      lead ? text.slice(lead.length).trimStart() : text,
-      (candidate) => isTag(candidate) || isV5FreeTag(candidate),
-      (candidate) =>
-        allowed.includes(candidate) ||
-        DRAMA_TAGS.has(candidate) ||
-        DELIVERY_EVENTS.has(candidate) ||
-        Object.values(config.irodori.tagMap).includes(candidate)
-    );
-    if (requests) {
-      const tag = englishTag;
-      if (tag && !Object.hasOwn(STYLE_DEFAULTS.tags, tag))
-        return {
-          ok: false,
-          error: 'unknown English voice tag ' + tag,
-          fix: 'use [whisper], [gentle] or an E-chan tag',
-        };
-      if (!requests.length)
-        return { ok: false, error: 'nothing to speak', fix: 'give an English line' };
-      return { ok: true, requests, tag, english: true };
-    }
-  }
   const tag = lead && allowed.includes(lead) ? lead : null;
   if (lead && !tag && !nativeTag(lead)) {
     return {
@@ -747,7 +794,7 @@ export function sayLine(text, config) {
     tag !== null && scopedTags(config).has(tag),
     v5,
     isTag,
-    config.english
+    true
   );
   if (!requests.some(hasSpeech)) {
     return {
@@ -1014,15 +1061,19 @@ export async function speakJob(job, config, { play, onLine, isAlive, log }) {
   // Full-control jobs carry their tags already: no tagger, no rules fallback, and their lines
   // may carry Irodori-TTS v5 free-form English tags.
   const explicit = Array.isArray(job.tags);
-  const english = config.english && (job.english ?? englishProse(requests.join(' ')));
+  const direct = config.language === 'en' || config.language === 'zh';
+  /** @type {ReturnType<typeof mandarinMood> | undefined} */
+  let mood;
   const synth = (/** @type {string} */ input, /** @type {number | undefined} */ seed) =>
-    english
+    direct
       ? englishTake(
           config,
           explicit && job.tags?.[0] ? input.replace(LEADING_TAG, '') : input,
           job.tags?.[0] === '[囁き]',
           seed,
-          isAlive
+          isAlive,
+          !explicit,
+          ...(mood ? /** @type {const} */ ([mood]) : [])
         )
       : synthesize(
           config.port,
@@ -1034,10 +1085,12 @@ export async function speakJob(job, config, { play, onLine, isAlive, log }) {
           config,
           explicit ? { freeTags: true } : undefined
         );
-  const transcribe = config.asr
-    ? (/** @type {Buffer} */ pcm, /** @type {number} */ rate) =>
-        transcribeTake(config.port, pcm, rate, config.asrTimeoutMs, english ? 'en' : 'ja')
-    : undefined;
+  const quickProgress = direct && job.progress && !explicit;
+  const transcribe =
+    config.asr && !quickProgress
+      ? (/** @type {Buffer} */ pcm, /** @type {number} */ rate) =>
+          transcribeTake(config.port, pcm, rate, config.asrTimeoutMs, config.language)
+      : undefined;
   const common = {
     synth,
     play,
@@ -1046,17 +1099,34 @@ export async function speakJob(job, config, { play, onLine, isAlive, log }) {
     gapMs: config.gapMs,
     fadeMs: config.fadeMs,
     verifyTakes: config.verifyTakes,
-    english,
-    tailCheck: !english && config.engine === 'irodori',
+    english: config.language === 'en',
+    mandarin: config.language === 'zh',
+    automaticEnglish: config.language === 'en' && !explicit,
+    tailCheck: !direct && config.engine === 'irodori',
     asrMinCoverage: config.asrMinCoverage,
     isAlive,
     log,
   };
   const noPackTags = scopedTags(config);
   try {
-    if (english) {
-      // The Japanese writer, tagger and packing pass would rewrite English.
-      await speakAll(requests, {
+    if (direct) {
+      // Pick from the whole job before the first-sentence split. Retries reuse this mood.
+      if (config.language === 'zh' && !explicit && style !== null) {
+        mood = mandarinMood(requests.join(' '));
+      }
+      // Read the selected language directly, without a Japanese rewrite.
+      let directLines = requests;
+      if (!explicit && config.firstChunkChars > 0) {
+        if (config.language === 'en')
+          directLines = firstEnglishSentence(requests, config.firstChunkChars);
+        else if (requests[0]?.length > config.firstChunkChars) {
+          // Keep a short Mandarin opening in one performance, avoiding a second pitch reset.
+          const first = requests[0].match(/^(.{5,}?[。！？][。！？」』）)】］\]”’"']*)(.*)$/u);
+          if (first && first[2].length >= 6)
+            directLines = [first[1], first[2], ...requests.slice(1)];
+        }
+      }
+      await speakAll(directLines, {
         ...common,
         tags: Promise.resolve({ tags: job.tags ?? [] }),
         fallback: () => null,
@@ -1139,10 +1209,12 @@ async function main() {
   const config = loadConfig(configFile, { voiceDir: DIR });
   const pidFile = path.join(STATE_DIR, 'say.pid');
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  // Claim generation before killing the previous process so any racing say.js
-  // immediately stops before spawning or feeding a second ffplay.
-  const generation = claimGeneration(STATE_DIR);
+  // Preview jobs already claimed their generation before probing the engine.
+  // A stale child must not replace the stop or touch a newer player.
+  if (job.generation && config.language !== 'ja') return;
+  const generation = job.generation ?? claimGeneration(STATE_DIR);
   const isAlive = () => isCurrentGeneration(STATE_DIR, generation);
+  if (!isAlive()) return;
   stopRecorded(pidFile, SAY_NAMES);
   if (!isAlive()) return;
   /** @type {import('node:child_process').ChildProcess | null} */

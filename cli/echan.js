@@ -14,7 +14,7 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import path from 'node:path';
-import { NotRunningError, request } from '../src/shared/client.js';
+import { NotRunningError, request, stopDaemon } from '../src/shared/client.js';
 import {
   daemonSocketPath,
   dataDir,
@@ -29,7 +29,12 @@ import {
 } from '../src/shared/paths.js';
 import { loadJson } from '../src/shared/store.js';
 import { mergeUserCues, motionSet } from '../src/shared/motions.js';
-import { setFlag, updateConfig } from '../src/shared/config.js';
+import {
+  migrateLegacyConfigSafely,
+  setFlag,
+  updateConfig,
+  updateTtsConfig,
+} from '../src/shared/config.js';
 import {
   BUILTIN_MODEL,
   configuredModelName,
@@ -47,8 +52,7 @@ import { dshHome, HARNESSES } from '../install/targets.js';
 import { recordClone, setup } from './setup.js';
 import { download, installModel, packModel, pinnedModel } from './assets.js';
 import { installSpeech } from './speech.js';
-import { loadConfig } from '../src/voice/config.js';
-import { englishProse, toSpeech } from '../src/voice/speech.js';
+import { loadConfig, VOICE_LANGUAGES } from '../src/voice/config.js';
 import { importViewer } from '../src/tools/import-viewer.js';
 import { importModel, locateModel3 } from '../src/tools/import-model.js';
 
@@ -84,7 +88,7 @@ copied out of it, such as the kyoten plugin)
                                   Install speech.cpp with its official installer script (latest,
                                   or <v>); the installer checks SHA-256 and adds it to PATH unless
                                   --no-modify-path is given
-  voice <command…>                Any engine command: status, stop, model, voice, english, asr, test,
+  voice <command…>                Any engine command: status, stop, model, voice, language, english, asr, test,
                                   make, import (echan voice help prints their usage)
   bubble on|off                   Show or hide the speech bubble (also controls bubble fallback)
   progress on|off                 Speak or show mid-task progress notes on PostToolUse
@@ -397,21 +401,75 @@ async function runVoiceInstall(args, deps) {
   return 0;
 }
 
+/** Interrupt both the daemon and standalone Japanese previews.
+ * @param {Deps} deps */
+async function interruptVoice(deps) {
+  const [res, code] = await Promise.all([
+    unlessDown(call(deps, '/v1/stop', { json: {}, daemon: true })),
+    voiceCli(['stop'], deps),
+  ]);
+  return res && res.status !== 200 ? failed(deps, res) : code;
+}
+
+/** A language write must not create a partial tts object before migration.
+ * Keep the legacy source and daemon in the same profile as the voice CLI.
+ * @param {Deps} deps */
+async function migrateVoiceSettings(deps) {
+  const file = settingsFileOf(deps);
+  const env = deps.env ?? process.env;
+  const dir = env.ECHAN_VOICE_DIR || path.join(deps.root ?? ROOT, 'src', 'voice');
+  await migrateLegacyConfigSafely(
+    file,
+    {
+      legacyVoiceFile: path.join(dir, 'config.json'),
+      stateFile: path.join(path.dirname(file), 'state.json'),
+    },
+    () => stopDaemon(cliCtx(deps))
+  );
+}
+
 /** @param {string[]} args @param {Deps} deps */
 async function runVoice(args, deps) {
   const [sub] = args;
   if (sub === undefined) throw new UsageError('voice takes on, off, or an engine command');
   if (sub === 'install') return runVoiceInstall(args.slice(1), deps);
+  if (sub === 'language') {
+    const file = settingsFileOf(deps);
+    if (args.length === 1) {
+      await migrateVoiceSettings(deps);
+      deps.out('Voice language: ' + loadConfig(file).language);
+      return 0;
+    }
+    const language = args[1];
+    if (args.length !== 2 || !Object.hasOwn(VOICE_LANGUAGES, language))
+      throw new UsageError('voice language [ja|en|zh]');
+    await migrateVoiceSettings(deps);
+    updateTtsConfig(
+      file,
+      (tts) => {
+        delete tts.english;
+        return { ...tts, language };
+      },
+      deps.lockOptions
+    );
+    const stopped = await interruptVoice(deps);
+    if (stopped !== 0) return stopped;
+    deps.out('Voice language: ' + language);
+    return 0;
+  }
   if (sub === 'test') {
+    await migrateVoiceSettings(deps);
     const config = loadConfig(settingsFileOf(deps));
     const text = args.slice(args[1] === '--harness' ? 3 : 1).join(' ');
-    if (config.english && englishProse(toSpeech(text, config).join(' '))) {
-      return sendSpeech(deps, { text, wait: true }, '/v1/english-test');
+    if (config.language !== 'ja') {
+      return sendSpeech(deps, { text, wait: true }, '/v1/voice-test');
     }
   }
-  if (sub === 'stop') {
-    await unlessDown(call(deps, '/v1/stop', { json: {}, daemon: true }));
-    return voiceCli(args, deps);
+  if (sub === 'stop') return interruptVoice(deps);
+  if (sub === 'english' && args.length === 2) {
+    // Setup can take minutes. Another client may switch languages while it runs.
+    const code = await voiceCli(args, deps);
+    return code === 0 ? interruptVoice(deps) : code;
   }
   if (sub !== 'on' && sub !== 'off') return voiceCli(args, deps);
   if (sub === 'off') {

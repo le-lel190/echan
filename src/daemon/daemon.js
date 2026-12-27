@@ -12,8 +12,8 @@ import { bubbleLines, showLines, toolHook } from './avatar.js';
 import { toHookInput } from './events.js';
 import { createRunner } from './runner.js';
 import { displayLine, sayLine } from '../voice/say.js';
-import { stopEnglish } from '../voice/english.js';
-import { englishProse, redactReply, toSpeech } from '../voice/speech.js';
+import { stopEnglish, warmVoice } from '../voice/english.js';
+import { redactReply, toSpeech } from '../voice/speech.js';
 
 /** @param {unknown} v @returns {v is Record<string, any>} */
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -68,7 +68,7 @@ export function createDaemon(deps) {
   let queue = Promise.resolve();
   let queued = 0;
   // stop() must also invalidate lines queued before a runner exists.
-  let sayGeneration = 0;
+  let playbackGeneration = 0;
   let queuedApprovals = 0;
   /** @type {(() => void) | undefined} */
   let interruptReply;
@@ -105,6 +105,21 @@ export function createDaemon(deps) {
         });
     }
     return wait ? startingEngine : false;
+  }
+
+  /** A preview or manual line can be cancelled while a shared engine is loading.
+   * Leave the startup available to later callers, but free the queue immediately.
+   * @param {import('../voice/config.js').VoiceConfig} config */
+  async function sayEngine(config) {
+    if (config.language !== 'ja' && !config.asr) return true;
+    const interrupted = Promise.withResolvers();
+    const cancel = () => interrupted.resolve(false);
+    waiting.add(cancel);
+    try {
+      return await Promise.race([upOrStart(config.port), interrupted.promise]);
+    } finally {
+      waiting.delete(cancel);
+    }
   }
 
   /**
@@ -157,6 +172,26 @@ export function createDaemon(deps) {
     } catch (error) {
       log(`playback: ${error instanceof Error ? error.message : error}`);
       return false;
+    }
+    // Keep automatic text visible if an optional voice is unavailable.
+    // Don't display a second copy when audio has already started.
+    if (
+      !played &&
+      result === false &&
+      toApp &&
+      config.language !== 'ja' &&
+      !job.tags &&
+      (job.progress || job.reply)
+    ) {
+      const visible = () => {
+        const flags = deps.loadSwitches();
+        return ctx.isAlive() && !flags.control && flags.avatar && flags.bubble !== false;
+      };
+      if (visible())
+        await showLines(
+          job.requests.map((text) => ({ text, tag: null })),
+          { send: deps.app.send, isAlive: visible }
+        );
     }
     return ctx.isAlive() && played && result !== false;
   }
@@ -290,6 +325,8 @@ export function createDaemon(deps) {
 
   /** @param {import('./events.js').DaemonEvent} input */
   async function handle(input) {
+    const generation = playbackGeneration;
+    const active = () => generation === playbackGeneration && automatic();
     const switches = deps.loadSwitches();
     if (switches.control) return;
     if (input.event === 'approval') {
@@ -297,23 +334,28 @@ export function createDaemon(deps) {
       const harness = input.harness ?? 'claude';
       void runner.start({
         kind: 'approval',
-        line: approvalLine(input.raw, harness),
+        line: approvalLine(input.raw, harness, deps.loadVoiceConfig().language),
         harness,
         switches,
       });
       return;
     }
     const toApp = switches.avatar ? await deps.app.ensure() : false;
-    if (switches.avatar && !automatic()) return;
+    if (!active()) return;
     const hook = toApp ? toolHook(input) : null;
     if (hook) void deps.app.send({ hook });
-    if (input.event === 'pre_tool' || queuedApprovals || (!switches.voice && !toApp)) return;
+    const early = input.event === 'pre_tool';
+    if (queuedApprovals || (!switches.voice && !toApp)) return;
+    // The completed Codex commentary is often available before a slow
+    // tool starts. The normal post-tool hook covers late arrivals.
+    if (early && (!input.progressNote || !switches.voice || switches.progress === false)) return;
     const config = deps.loadVoiceConfig();
     const bubbleOn = switches.bubble !== false;
     const progressOn =
       typeof switches.progress === 'boolean'
         ? switches.progress
         : Boolean(config.progress?.enabled);
+    if (early && (!progressOn || config.language === 'ja')) return;
     const effectiveConfig = {
       ...config,
       spoken: {
@@ -329,13 +371,13 @@ export function createDaemon(deps) {
     // Transfer the writer to playback. Skipped events release it in the queue.
     /** @param {Task} task */
     function start(task) {
-      if (!automatic()) return;
+      if (!active()) return;
       const id = input.writerId;
       input.writerId = undefined;
       void runner.start(task).finally(() => releaseWriter(id));
     }
 
-    if (input.event === 'post_tool') {
+    if (early || input.event === 'post_tool') {
       const session = `${input.harness}:${input.session ?? ''}`;
       const readState = () => ({ lastId: lastNoteBySession.get(session), lastAt: lastProgressAt });
       /** @param {{ lastId: string, lastAt: number }} next */
@@ -349,7 +391,7 @@ export function createDaemon(deps) {
         }
       };
       if (!switches.voice && (!toApp || !bubbleOn)) {
-        if (progressOn) log(`${input.harness} post_tool: output off`);
+        if (progressOn) log(`${input.harness} ${input.event}: output off`);
         return;
       }
       const picked = selectProgress(input, effectiveConfig, {
@@ -357,12 +399,13 @@ export function createDaemon(deps) {
         readState,
       });
       if (!picked.ok) {
-        log(`${input.harness} post_tool: ${picked.reason}`);
+        log(`${input.harness} ${input.event}: ${picked.reason}`);
         return;
       }
       if (switches.voice) {
-        const up = await replyEngine(effectiveConfig.port);
-        if (queuedApprovals || !automatic()) return;
+        // English and Mandarin progress use neither speech.cpp synthesis nor ASR.
+        const up = config.language !== 'ja' || (await replyEngine(effectiveConfig.port));
+        if (queuedApprovals || !active()) return;
         if (up) {
           writeState({ lastId: picked.key, lastAt: picked.now });
           start({
@@ -378,10 +421,10 @@ export function createDaemon(deps) {
             config: effectiveConfig,
             toApp,
           });
-          log(`${input.harness} post_tool: speaking`);
+          log(`${input.harness} ${input.event}: speaking`);
           return;
         }
-        log(`${input.harness} post_tool: engine down`);
+        log(`${input.harness} ${input.event}: engine down`);
       }
       if (!toApp || !bubbleOn) return;
       writeState({ lastId: picked.key, lastAt: picked.now });
@@ -393,7 +436,7 @@ export function createDaemon(deps) {
         config: effectiveConfig,
         progress: true,
       });
-      log(`${input.harness} post_tool: dialogue box`);
+      log(`${input.harness} ${input.event}: dialogue box`);
       return;
     }
 
@@ -403,7 +446,7 @@ export function createDaemon(deps) {
         up: replyEngine,
         start: (job) => start({ kind: 'speak', job, config: effectiveConfig, toApp }),
       });
-      if (queuedApprovals) return;
+      if (queuedApprovals || !active()) return;
       log(`${input.harness} ${input.event}: ${result.spoken ? 'speaking' : result.reason}`);
       if (result.spoken) return;
       reason = result.reason ?? '';
@@ -412,7 +455,7 @@ export function createDaemon(deps) {
     if (!toApp || !bubbleOn || (reason !== 'voice off' && reason !== 'engine down')) return;
     const reply = replyOf(input);
     if (!reply) return;
-    const redacted = redactReply(reply, config.english);
+    const redacted = redactReply(reply, config.language !== 'ja');
     start({
       kind: 'bubble',
       reply: redacted,
@@ -430,9 +473,22 @@ export function createDaemon(deps) {
      * @param {unknown} body
      */
     event(body) {
+      if (isObject(body) && body.event === 'warmup') {
+        try {
+          const flags = deps.loadSwitches();
+          if (flags.voice && !flags.control && !runner.busy) {
+            armIdle();
+            void warmVoice(deps.loadVoiceConfig()).catch(() => log('voice warmup unavailable'));
+          }
+        } catch {
+          log('voice warmup unavailable');
+        }
+        return { ok: true };
+      }
       const input = toHookInput(body);
       if (!input) return { ok: false, error: 'not a hook event' };
-      if (!automatic()) {
+      const flags = deps.loadSwitches();
+      if (flags.control) {
         log(`${input.harness} ${input.event}: control mode`);
         void releaseWriter(input.writerId);
         return { ok: true };
@@ -447,10 +503,23 @@ export function createDaemon(deps) {
         interruptReply?.();
       }
       // Codex can append a final reply or start another turn as soon as this event is acknowledged.
-      if (input.harness === 'codex' && input.event === 'post_tool') {
-        input.progressNote = progressOf(input);
+      if (input.harness === 'codex') {
+        if (input.event === 'post_tool') input.progressNote = progressOf(input);
+        if (input.event === 'pre_tool') {
+          // Snapshot before the tool can advance the transcript. A null
+          // snapshot must never be replaced by a later note in the queue.
+          input.progressNote = null;
+          if (flags.voice && flags.progress !== false) {
+            try {
+              if (deps.loadVoiceConfig().language !== 'ja') input.progressNote = progressOf(input);
+            } catch {
+              log('codex pre_tool: progress unavailable');
+            }
+          }
+        }
       }
       armIdle();
+      const generation = playbackGeneration;
       queued++;
       queue = queue
         .then(async () => {
@@ -458,7 +527,7 @@ export function createDaemon(deps) {
           if (!event) return;
           if (event.event === 'approval') queuedApprovals--;
           try {
-            await handle(event);
+            if (generation === playbackGeneration) await handle(event);
           } finally {
             void releaseWriter(event.writerId);
           }
@@ -474,7 +543,7 @@ export function createDaemon(deps) {
      * (no tagger, no summary). Needs `control` and `voice` on. Resolves when the line is accepted
      * (or refused); `done` settles with whether the line finished.
      * @param {unknown} body
-     * @param {boolean} [preview] English voice test, limited to automatic English prose.
+     * @param {boolean} [preview] Voice test for a selected non-Japanese language.
      * @returns {Promise<{ ok: true, done: Promise<{ spoken: boolean }> } | { ok: false, error: string, fix?: string }>}
      */
     say(body, preview = false) {
@@ -488,7 +557,7 @@ export function createDaemon(deps) {
       if (preview && body.cue !== undefined) {
         return Promise.resolve({
           ok: false,
-          error: 'English preview does not accept a cue',
+          error: 'Voice preview does not accept a cue',
           fix: 'use say in control mode',
         });
       }
@@ -527,24 +596,23 @@ export function createDaemon(deps) {
         ? { ok: true, requests: toSpeech(body.text, config), tag: null }
         : sayLine(body.text, config);
       if (!parsed.ok) return Promise.resolve(parsed);
-      if (preview && (!config.english || !englishProse(parsed.requests.join(' ')))) {
+      if (preview && (config.language === 'ja' || !parsed.requests.length)) {
         return Promise.resolve({
           ok: false,
-          error: 'English preview unavailable',
-          fix: 'enable English and provide an English line',
+          error: 'Voice preview unavailable',
+          fix: 'select en or zh and provide a spoken line',
         });
       }
       const cue = /** @type {string | null | undefined} */ (body.cue);
       const job = {
         requests: parsed.requests,
         tags: parsed.requests.map(() => parsed.tag),
-        ...(config.english && { english: preview || parsed.english === true }),
         harness: 'say',
         ...(cue !== undefined && { cue }),
       };
-      const generation = sayGeneration;
+      const generation = playbackGeneration;
       const activeSwitches = () => {
-        if (generation !== sayGeneration) return null;
+        if (generation !== playbackGeneration) return null;
         const current = deps.loadSwitches();
         return (preview || current.control) && current.voice ? current : null;
       };
@@ -557,7 +625,7 @@ export function createDaemon(deps) {
           .then(async () => {
             const cancelled = () => answer({ ok: false, error: 'say cancelled' });
             if (!activeSwitches()) return cancelled();
-            const up = await upOrStart(config.port);
+            const up = await sayEngine(config);
             const enabled = activeSwitches();
             if (!enabled) return cancelled();
             if (!up) {
@@ -586,7 +654,8 @@ export function createDaemon(deps) {
     settled: () => queue,
     stop() {
       stopEnglish();
-      sayGeneration++;
+      playbackGeneration++;
+      interruptReply?.();
       for (const cancel of waiting) cancel();
       runner.cancel();
       return { ok: true };
@@ -596,7 +665,8 @@ export function createDaemon(deps) {
     },
     close() {
       stopEnglish();
-      sayGeneration++;
+      playbackGeneration++;
+      interruptReply?.();
       clearTimeout(idleTimer);
       for (const cancel of waiting) cancel();
       runner.cancel();
@@ -629,7 +699,7 @@ async function readJson(req) {
 
 /**
  * HTTP over the daemon's private socket: POST /v1/event, POST /v1/say (full-control speech),
- * POST /v1/english-test (automatic English prose only), GET /v1/status,
+ * POST /v1/voice-test (selected English or Mandarin voice), GET /v1/status,
  * POST /v1/stop (stop speaking), POST /v1/exit.
  * @param {{ socketPath: string, daemon: ReturnType<typeof createDaemon>, onExit: () => void, token?: string }} options
  */
@@ -647,13 +717,13 @@ export async function startDaemonServer({ socketPath, daemon, onExit, token }) {
       const answer = daemon.event(body);
       return sendJson(res, answer.ok ? 200 : 400, answer);
     }
-    if (route === 'POST /v1/say' || route === 'POST /v1/english-test') {
+    if (route === 'POST /v1/say' || route === 'POST /v1/voice-test') {
       const body = await readJson(req);
       if (body === undefined)
         return sendJson(res, 400, { ok: false, error: 'invalid or too large' });
       let answer;
       try {
-        answer = await daemon.say(body, route === 'POST /v1/english-test');
+        answer = await daemon.say(body, route === 'POST /v1/voice-test');
       } catch (error) {
         return sendJson(res, 500, {
           ok: false,
