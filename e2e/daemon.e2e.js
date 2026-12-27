@@ -232,6 +232,32 @@ test('menu follows external language changes and legacy English settings without
   setSwitches(switches);
 });
 
+test('a menu reread can restore Japanese models before the file watcher runs', async () => {
+  const saved = { voice: false, avatar: true };
+  setSwitches(saved, { language: 'zh' });
+  await expect.poll(voiceMenus).toEqual(fixedMenus.zh);
+  const names = await ctx.app.evaluate(
+    async (_electron, { file, saved }) => {
+      const g = /** @type {any} */ (globalThis);
+      g.__echanUseCatalog({
+        models: [{ name: 'irodori-tts-v5', type: 'f16', files: [{ type: 'f16', fetched: true }] }],
+      });
+      // Complete the switch and menu reads in the same turn, before fs.watch can deliver it.
+      process
+        .getBuiltinModule('node:fs')
+        .writeFileSync(file, JSON.stringify({ ...saved, tts: { language: 'ja' } }));
+      g.__echanTray();
+      await Promise.resolve();
+      return g
+        .__echanTray()
+        .find((/** @type {any} */ s) => s.label === 'Voice model')
+        ?.submenu.map((/** @type {any} */ s) => s.label);
+    },
+    { file: path.join(ctx.home, 'config.json'), saved }
+  );
+  expect(names).toContain('irodori-tts-v5');
+});
+
 test('a Japanese menu left open during an external switch cannot change the saved voice', async () => {
   const flags = { voice: false, avatar: true };
   const saved = { voice: 'echan', model: 'irodori-tts-v5' };

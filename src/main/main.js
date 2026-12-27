@@ -870,7 +870,12 @@ function readMenuConfig() {
  */
 function currentVoices() {
   try {
+    const previous = bubbleLanguage;
     const config = readMenuConfig();
+    // If a menu read caught a missed external switch, the language has
+    // already changed in readMenuConfig, so rebuilding cannot loop.
+    if (previous !== 'ja' && config.language === 'ja' && voiceCatalog === null)
+      void refreshVoices();
     voiceMenu = {
       language: config.language,
       ...voiceChoices({

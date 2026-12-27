@@ -756,3 +756,10 @@ test('Mandarin split retries keep the job direction and original bubble text', a
   expect(inputs.every((text) => text.includes('安慰'))).toBe(true);
   expect(onLine.mock.calls.flat()).toEqual(parts);
 });
+
+test('only the Drama whisper worker receives the selected speech device', () => {
+  expect(workerCommand('speech', true, 'gpu 0')).toEqual(
+    expect.arrayContaining(['--device', 'gpu 0'])
+  );
+  expect(workerCommand('speech', false, 'gpu 0')).not.toContain('--device');
+});

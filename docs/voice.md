@@ -28,8 +28,8 @@ node cli/echan.js voice language zh    # Mandarin, after setup below
 node cli/echan.js voice language ja    # return to Japanese
 ```
 
-Switching stops playback. It leaves the voice switch, Japanese model and voice
-settings alone. Prepare optional models separately. English and Mandarin read
+Switching stops playback and cancels pending manual lines and previews, including those waiting
+for the engine to start. It keeps the voice switch, Japanese model and voice settings. Prepare optional models separately. English and Mandarin read
 cleaned text up to the reply or progress limit. Local expression rules run
 without the Japanese writer or tagger. Both voices receive standard digits
 and percent signs for full-width numbers. For large counts, Kitten can
@@ -185,7 +185,8 @@ node cli/echan.js control off
 
 The bundled reference files are synthetic E-chan clips. Normal speech uses
 `src/voice/voices/echan-en-ref34.wav` and the matching transcript in
-`kitten.py`. The whisper uses `echan-en-whisper.voice.gguf`. Neither
+`kitten.py`. The whisper uses `src/voice/voices/english/echan-en-whisper.voice.gguf` and honors the
+configured speech device. Neither
 overwrites the imported voice library or the Japanese speaker selection.
 
 ---
@@ -579,6 +580,8 @@ resolve under `src/voice/`.
 
 | Key                                          | Default                                                                                                  | Meaning                                                                                                                                                                                                                                                                                                                                                                           |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `language`                                   | `"ja"`                                                                                                   | Select Japanese (`"ja"`), English (`"en"`) or Mandarin (`"zh"`) for automatic and manual speech.                                                                                                                                                                                                                                                                                  |
+| `english`                                    | unset                                                                                                    | Legacy flag. Only `true` with no `language` setting selects English. Setting a language removes this flag.                                                                                                                                                                                                                                                                        |
 | `speech`                                     | `~/.local/bin/speech` (POSIX) / `~/AppData/Local/Programs/speech.cpp/current/speech.exe` (Windows)       | Path to `speech` binary                                                                                                                                                                                                                                                                                                                                                           |
 | `engine`                                     | `"auto"`                                                                                                 | `"auto"` (detects `"irodori"` from `model`, else `"drama"`), `"drama"`, or `"irodori"`                                                                                                                                                                                                                                                                                            |
 | `device`                                     | `null`                                                                                                   | Optional `speech serve --device` value (`"auto"`, `"gpu"`, `"cpu"`, or a `speech devices` name); `null` omits the flag                                                                                                                                                                                                                                                            |

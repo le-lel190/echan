@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { main } from '../cli/echan.js';
@@ -23,6 +23,7 @@ function io(over = {}) {
     installFile: path.join(dir, 'install.json'),
     daemonSocket: path.join(dir, 'daemon.sock'),
     root: '/clone',
+    env: { ECHAN_HOME: dir, ECHAN_VOICE_DIR: path.join(dir, 'voice') },
     spawn,
     request,
     ...over,
@@ -33,6 +34,83 @@ function io(over = {}) {
 const json = (/** @type {string} */ file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('echan voice', () => {
+  it('isolates language changes from the inherited voice folder', async () => {
+    const external = fresh();
+    const original = path.join(external, 'config.json');
+    writeFileSync(original, JSON.stringify({ model: 'irodori-tts-v5' }));
+    vi.stubEnv('ECHAN_VOICE_DIR', external);
+    vi.stubEnv('ECHAN_HOME', fresh());
+    try {
+      const t = io();
+      expect(await main(['voice', 'language', 'zh'], t.deps)).toBe(0);
+      expect(existsSync(original)).toBe(true);
+      expect(json(t.deps.settingsFile).tts).toEqual({ language: 'zh' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it('the first language query agrees with the preview of a pending legacy voice', async () => {
+    const home = fresh(),
+      voice = fresh();
+    writeFileSync(
+      path.join(voice, 'config.json'),
+      JSON.stringify({ english: true, voice: 'echan-calm' })
+    );
+    const settingsFile = path.join(home, 'config.json');
+    writeFileSync(settingsFile, JSON.stringify({ voice: true }));
+    const t = io({ settingsFile, env: { ECHAN_HOME: home, ECHAN_VOICE_DIR: voice } });
+    expect(await main(['voice', 'language'], t.deps)).toBe(0);
+    expect(t.out.at(-1)).toContain('en');
+    expect(await main(['voice', 'test', 'Hello!'], t.deps)).toBe(0);
+    expect(t.request).toHaveBeenCalledWith(expect.objectContaining({ path: '/v1/voice-test' }));
+  });
+  it.each(['language', 'test'])(
+    'migrates Japanese preferences before the first voice %s',
+    async (command) => {
+      const home = fresh(),
+        root = fresh();
+      const voiceDir = path.join(root, 'src', 'voice');
+      mkdirSync(voiceDir, { recursive: true });
+      const saved = {
+        model: 'irodori-tts-v5-pdd2',
+        voice: 'echan-calm',
+        voiceFile: 'voices/echan-calm-irodori.voice.gguf',
+        style: null,
+        spoken: { maxChars: 80 },
+      };
+      const legacy = path.join(voiceDir, 'config.json');
+      writeFileSync(
+        legacy,
+        JSON.stringify({ ...saved, english: true, progress: { enabled: true } })
+      );
+      const file = path.join(home, 'config.json');
+      writeFileSync(file, JSON.stringify({ voice: false }));
+      const t = io({ root, settingsFile: file, env: { ECHAN_HOME: home } });
+      const args = command === 'test' ? ['voice', 'test', 'Hello!'] : ['voice', 'language', 'zh'];
+      expect(await main(args, t.deps)).toBe(0);
+      expect(json(file)).toEqual({
+        voice: false,
+        progress: true,
+        tts: { ...saved, ...(command === 'test' ? { english: true } : { language: 'zh' }) },
+      });
+      expect(existsSync(legacy + '.migrated')).toBe(true);
+      if (command === 'test')
+        expect(t.request).toHaveBeenCalledWith(expect.objectContaining({ path: '/v1/voice-test' }));
+    }
+  );
+  it('honors the isolated voice folder and does not migrate on invalid language input', async () => {
+    const home = fresh(),
+      dir = fresh();
+    const file = path.join(home, 'config.json');
+    const original = path.join(dir, 'config.json');
+    writeFileSync(original, JSON.stringify({ model: 'irodori-tts-v5' }));
+    const t = io({ settingsFile: file, env: { ECHAN_HOME: home, ECHAN_VOICE_DIR: dir } });
+    expect(await main(['voice', 'language', 'invalid'], t.deps)).not.toBe(0);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(original)).toBe(true);
+    expect(await main(['voice', 'language', 'en'], t.deps)).toBe(0);
+    expect(json(file).tts).toEqual({ model: 'irodori-tts-v5', language: 'en' });
+  });
   it('selects a persistent voice language without enabling voice or changing its model', async () => {
     const t = io();
     const file = t.deps.settingsFile;

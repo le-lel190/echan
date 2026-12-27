@@ -21,8 +21,8 @@ export function kittenPaths() {
   return { python, cache };
 }
 
-/** @param {string} speech @param {boolean} whisper */
-export function workerCommand(speech, whisper) {
+/** @param {string} speech @param {boolean} whisper @param {string|null} [device] */
+export function workerCommand(speech, whisper, device) {
   if (whisper) {
     const model =
       process.env.ECHAN_ENGLISH_DRAMA ||
@@ -31,8 +31,9 @@ export function workerCommand(speech, whisper) {
       speech,
       'worker',
       model,
+      ...(device ? ['--device', device] : []),
       '--add-voice',
-      'echan=' + path.join(folder, 'voices', 'echan-en-whisper.voice.gguf'),
+      'echan=' + path.join(folder, 'voices', 'english', 'echan-en-whisper.voice.gguf'),
     ];
   }
   const { python, cache } = kittenPaths();
@@ -306,7 +307,7 @@ export function stopEnglish() {
 }
 
 /**
- * @param {Pick<import('./config.js').VoiceConfig,'speech'|'synthTimeoutMs'> & {language?:string,progress?:{enabled:boolean},style?:object|null}} config
+ * @param {Pick<import('./config.js').VoiceConfig,'speech'|'synthTimeoutMs'> & {language?:string,progress?:{enabled:boolean},style?:object|null,device?:string|null}} config
  * @param {string} text @param {boolean} whisper @param {number|undefined} seed
  * @param {()=>boolean} alive
  * @param {boolean} [automatic] Automatic speech can use local tone and faster decoding.
@@ -321,7 +322,7 @@ export async function englishTake(config, text, whisper, seed, alive, automatic 
   const mandarin = config.language === 'zh';
   const autoStyle = automatic && config.style !== null;
   const input = mandarin ? voxInput(text, whisper, seed, autoStyle, mood) : null;
-  const command = mandarin ? voxCommand() : workerCommand(config.speech, whisper);
+  const command = mandarin ? voxCommand() : workerCommand(config.speech, whisper, config.device);
   const ticket = ++generation;
   const kitten = !mandarin && !whisper;
   if (

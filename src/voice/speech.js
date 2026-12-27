@@ -3,9 +3,74 @@
  *
  * Pure functions: no I/O, so the Stop hook can call them inside its time limit.
  */
-import { REDACTED, SECRET_LABEL, redactSecrets } from '../agents/redact.js';
+import { DRAMA_TAGS } from './drama-tags.js';
+import { REDACTED, isNumericTokenCount, isSecretLabel, redactSecrets } from '../agents/redact.js';
 
-const EMPHASIS = /(\*\*|~~|\*)(?=\S)([^\n]*?\S)\1/g;
+// Only explicit delivery events are special inside direct prose. Free-form
+// Japanese tags use the Japanese parser. A key label like [page down] is prose.
+export const DELIVERY_EVENTS = new Set([
+  ...DRAMA_TAGS,
+  '[playfully smug]',
+  '[pause]',
+  '[sigh]',
+  '[soft inhale]',
+  '[soft inhalation]',
+  '[soft breathy giggle]',
+  '[gentle, breathy]',
+  '[cutesy tone]',
+  '[gentle]',
+  '[playfully teasing]',
+  '[playfully exasperated]',
+  '[concerned]',
+  '[smug]',
+  '[whisper]',
+  '[whispers]',
+]);
+
+/** Strip the same three Markdown delimiters without rescanning an unmatched
+ * suffix for each opener. A closer must follow a non-space on this line.
+ * @param {string} text */
+function stripEmphasis(text) {
+  if (!/[*~_]/.test(text)) return text;
+  return text
+    .split('\n')
+    .map((line) => {
+      let out = '',
+        last = 0;
+      const unmatched = new Set();
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] !== '*' && line[i] !== '~' && line[i] !== '_') continue;
+        const assigned = assignedKey(line, i);
+        if (line[i] === '_' && !assigned) continue;
+        for (const mark of line[i] === '~' ? ['~~'] : [line[i].repeat(2), line[i]]) {
+          const start = i + mark.length;
+          if (unmatched.has(mark) || !line.startsWith(mark, i) || !/\S/.test(line[start] ?? ''))
+            continue;
+          let end = line.indexOf(mark, start + 1);
+          // An underscore within a word cannot close an emphasized value.
+          while (
+            end !== -1 &&
+            (/\s/.test(line[end - 1]) ||
+              (mark.startsWith('_') && /[\p{L}\p{N}_]/u.test(line[end + mark.length] ?? '')))
+          )
+            end = line.indexOf(mark, end + 1);
+          if (end === -1) {
+            unmatched.add(mark);
+            continue;
+          }
+          const value = line.slice(start, end);
+          out +=
+            line.slice(last, i) +
+            (assigned && !isNumericTokenCount(assigned, value) ? REDACTED : value);
+          last = end + mark.length;
+          i = last - 1;
+          break;
+        }
+      }
+      return out + line.slice(last);
+    })
+    .join('\n');
+}
 
 /** Pair parentheses once, including on lines with many incomplete links.
  * @param {string} text
@@ -46,35 +111,97 @@ function mapLinks(text, replace) {
   return out + text.slice(last);
 }
 
-/** Process outer HTML elements as units, including nested spans of the same
- * name. Only paired tags are candidates so <placeholders> remain untouched.
+// Never consume another opening bracket while searching for a tag's end.
+const HTML_TAG = /<(\/?)([a-z][\w-]*)(?![\w-])[^<>]*>/gi;
+const VOID_TAG = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
+
+/** Index pairs once, without recursion. A stray close cannot invalidate the
+ * surrounding element, and a missing inner close cannot hide an outer pair.
  * @param {string} text
- * @param {(element:string, offset:number, input:string)=>string} replace
+ * @param {(start:number, name:string, from:number, to:number) => string | null} replace
  */
 function mapElements(text, replace) {
   if (!text.includes('</')) return text;
-  /** @type {{name:string,start:number}[]} */
+  /** @typedef {{name:string,start:number,end:number,from:number,to:number}} Span */
+  /** @type {Span[]} */
+  const elements = [];
+  /** @type {Span[]} */
   const stack = [];
-  /** @type {Map<number,number>} */
-  const pairs = new Map();
-  for (const tag of text.matchAll(/<(\/?)([a-z][\w-]*)\b[^>\n]*>/gi)) {
+  /** @type {Map<string,number>} */
+  const counts = new Map();
+  let visible = 0,
+    last = 0;
+  for (const tag of text.matchAll(HTML_TAG)) {
+    visible += text.slice(last, tag.index).replace(/\s/g, '').length;
+    last = tag.index + tag[0].length;
     const name = tag[2].toLowerCase();
-    if (!tag[1]) stack.push({ name, start: tag.index });
-    else if (stack.at(-1)?.name === name) {
-      const open = stack.pop();
-      if (open) pairs.set(open.start, tag.index + tag[0].length);
+    if (VOID_TAG.test(name) || tag[0].endsWith('/>')) continue;
+    if (!tag[1]) {
+      const span = { name, start: tag.index, end: 0, from: visible, to: 0 };
+      stack.push(span);
+      elements.push(span);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    } else if (counts.get(name)) {
+      while (stack.length) {
+        const open = /** @type {Span} */ (stack.pop());
+        counts.set(open.name, (counts.get(open.name) ?? 1) - 1);
+        if (open.name === name) {
+          open.end = last;
+          open.to = visible;
+          break;
+        }
+      }
     }
   }
-  let last = 0,
-    out = '';
-  for (let i = text.indexOf('<'); i !== -1; i = text.indexOf('<', i + 1)) {
-    const end = pairs.get(i);
-    if (end === undefined) continue;
-    out += text.slice(last, i) + replace(text.slice(i, end), i, text);
+  let out = '';
+  last = 0;
+  for (const { start, end, name, from, to } of elements) {
+    if (!end || start < last) continue;
+    const replacement = replace(start, name, from, to);
+    if (replacement === null) continue; // Still visit any nested labels.
+    out += text.slice(last, start) + replacement;
     last = end;
-    i = end - 1;
   }
   return out + text.slice(last);
+}
+
+/** @param {string} input @param {number} offset */
+function assignedKey(input, offset) {
+  const before = /(?<=(["'「」『』“”‘’]?([\w-]+)["'「」『』“”‘’]?\s*[:=：＝])\s*)/y;
+  before.lastIndex = offset;
+  const key = before.exec(input);
+  if (key && isSecretLabel(key[1])) return key[2];
+  const auth = /(?<=\b(?:Authorization\s*[:：]\s*Basic|Bearer)\s+)/iy;
+  auth.lastIndex = offset;
+  return auth.test(input) ? 'Authorization' : null;
+}
+
+/** Find labels on the visible text once. Offsets count non-space characters
+ * so padding inside a wrapper doesn't change which range it encloses.
+ * @param {string} text */
+function unwrapHtmlLabels(text) {
+  if (!text.includes('</')) return text;
+  const view = text.replace(HTML_TAG, '');
+  const key = /(?<![\w-])(["'「」『』“”‘’]?[\w-]+["'「」『』“”‘’]?)\s*([:=：＝])/g;
+  /** @type {{from:number,to:number}[]} */
+  const labels = [];
+  let last = 0,
+    offset = 0;
+  for (const match of view.matchAll(key)) {
+    if (!isSecretLabel(match[0]) && !/^authorization$/i.test(match[1])) continue;
+    offset += view.slice(last, match.index).replace(/\s/g, '').length;
+    last = match.index;
+    labels.push({ from: offset, to: offset + match[1].length + 1 });
+  }
+  if (!labels.length) return text;
+  const compact = view.replace(/\s/g, '');
+  let i = 0;
+  return mapElements(text, (_start, _name, from, to) => {
+    // Spans arrive in opening order. A label may cross sibling tags.
+    while (labels[i] && labels[i].to <= from) i++;
+    const range = labels[i];
+    return range && from >= range.from && to <= range.to ? compact.slice(from, to) : null;
+  });
 }
 
 /** Unwrap assignment labels before code, HTML or links can discard the key.
@@ -82,59 +209,90 @@ function mapElements(text, replace) {
  * @param {string} text
  */
 function normalizeLabels(text) {
-  /** @param {string} match @param {string} label @param {number} offset @param {string} input */
-  const unwrap = (match, label, offset, input) => {
+  /** @param {string} label @param {string} rest */
+  const unwrap = (label, rest) => {
     const key = label
       .trim()
-      .replace(/^[`*_~]+|[`*_~]+$/g, '')
+      .replace(/^[`*_~]+|(?<![`*_~])[`*_~]+$/g, '')
       .trim();
-    // A native event like [pause](dialogue): must keep its dialogue.
-    if (SECRET_LABEL.test(key)) return key;
-    return SECRET_LABEL.test(key + '=') &&
-      /^[*_~]*\s*[:=：＝]/.test(input.slice(offset + match.length))
+    if (isSecretLabel(key)) return key;
+    return isSecretLabel(key + '=') && /^[*_~]*(?:<\/?[\w-]+>\s*)*\s*[:=：＝]/.test(rest)
       ? key
-      : match;
+      : null;
   };
-  // A rich-text editor may wrap the separator in a separate span.
-  const labels = mapElements(text, (element, offset, input) => {
-    const inner = element.replace(/<[^>]*>/g, '').trim();
-    if (/^[:=：＝]$/.test(inner)) return inner;
-    if (
-      SECRET_LABEL.test(inner + '=') &&
-      /^\s*<[^>]+>\s*[:=：＝]/.test(input.slice(offset + element.length))
+  /** @param {string} match @param {string} label @param {number} offset @param {string} input */
+  const format = (match, label, offset, input) =>
+    unwrap(label, input.slice(offset + match.length)) ?? match;
+  // Resolve either **key**: or **key:** before looking at value markup.
+  // Pair only the label delimiters; a following emphasis can enclose the value.
+  const keyed = text.replace(
+    /(?<![\w*~])([*_~]{1,3})(["'「」『』“”‘’]?[a-z0-9][\w-]*?["'「」『』“”‘’]?)(?:\1\s*([:=：＝])|([:=：＝])[ \t]*\1)/gi,
+    (match, _mark, key, outside, inside) =>
+      isSecretLabel(key + '=') ? key + (outside ?? inside) : match
+  );
+  const linked = mapLinks(
+    keyed.replace(/(?<!`)`+([^`\n]+)`+/g, format),
+    (match, label, offset, input) =>
+      assignedKey(input, offset) ? REDACTED : format(match, label, offset, input)
+  ).replace(/\[([^[\]\n]+)\]/g, format);
+  const labels = unwrapHtmlLabels(linked)
+    .replace(/(?<![\w-])([\w-]+)(?:[ \t]*\[[^[\]\n]+\])+[ \t]*(?=[:=：＝])/g, (match, key) =>
+      isSecretLabel(key + '=') ? key : match
     )
-      return inner;
-    return unwrap(element, inner, offset, input);
+    .replace(
+      /(?<![\w-])(["'「」『』“”‘’]?[\w-]+["'「」『』“”‘’]?\s*[:=：＝])((?:[ \t]*\[[^[\]\n]+\])+)/g,
+      (match, key, events) =>
+        isSecretLabel(key)
+          ? key +
+            events.replace(/\[[^[\]\n]+\]/g, (/** @type {string} */ tag) =>
+              DELIVERY_EVENTS.has(tag) ? '' : tag
+            )
+          : match
+    );
+  // A link or code span may be a complete multiword value. Check after
+  // unwrapping labels and events, when its key is finally visible.
+  const values = mapLinks(labels, (match, _label, offset, input) =>
+    assignedKey(input, offset) ? REDACTED : match
+  );
+  return values.replace(/(?<!`)`+([^`\n]+)`+/g, (match, code, offset, input) => {
+    const key = assignedKey(input, offset);
+    return key && !isNumericTokenCount(key, code) ? REDACTED : match;
   });
-  return mapLinks(labels.replace(/`+([^`\n]+)`+/g, unwrap), unwrap);
+}
+
+/** Also protect decorated assignments when English speech is off. Leave
+ * ordinary Japanese dialogue and native delivery markup alone.
+ * @param {string} text */
+function decoratedAssignment(text) {
+  return /[:=：＝]/.test(text) && /[<[`*_~]/.test(text);
 }
 
 /** Normalize before the hook's first redaction too, since the dialogue box
- * may receive only the redacted copy. Strip paired emphasis before handling
- * nested delimiters so a multiword or Japanese heading keeps no stray stars.
+ * may receive only the redacted copy.
  * @param {string} text @param {boolean} [direct]
  */
 export function redactReply(text, direct = false) {
-  if (!direct) return redactSecrets(text);
-  const plain = normalizeLabels(text)
-    .replace(EMPHASIS, '$2')
-    .replace(/(?<![\w*~])[_*~]+(?=[a-z0-9][\w-]*[*~]*\s*[:=：＝])/gi, '')
-    .replace(/([:=：＝])[*_~]+(?=\s)/g, '$1')
-    .replace(/([a-z0-9])[*_~]+(?=\s*[:=：＝])/gi, '$1')
-    .replace(EMPHASIS, '$2');
-  // A paired element contains an actual value, unlike a lone <placeholder>.
-  // Check immediately to the left, without scanning the full reply per element.
-  const beforeElement = /(?<=(["'「」『』“”‘’]?[\w-]+["'「」『』“”‘’]?\s*[:=：＝]\s*))/y;
-  const masked = redactSecrets(
-    mapElements(plain, (element, offset, input) => {
-      beforeElement.lastIndex = offset;
-      const key = beforeElement.exec(input)?.[1];
-      return key && SECRET_LABEL.test(key.trimEnd()) ? REDACTED : element;
-    })
+  if (!direct && !decoratedAssignment(text)) return redactSecrets(text);
+  const noBreaks = text.replace(HTML_TAG, (tag, _close, name) =>
+    VOID_TAG.test(name) || tag.endsWith('/>') ? ' ' : tag
   );
-  // A delivery scope immediately after a separator looks like a placeholder
-  // to the generic redactor. Never forward the newly exposed value to a writer.
-  const flat = masked.replace(SCOPED_TAG_RE, '');
+  const plain = stripEmphasis(
+    stripEmphasis(normalizeLabels(noBreaks))
+      .replace(
+        /(?<![\w*~])[_*~]+(?=["'「」『』“”‘’]?[a-z0-9][\w-]*["'「」『』“”‘’]?[*~]*\s*[:=：＝])/gi,
+        ''
+      )
+      .replace(/([:=：＝])[ \t]*[*_~]+(?=\s|["'「『“‘`<]|$)/g, '$1')
+      .replace(/([a-z0-9]["'「」『』“”‘’]?)[*_~]+(?=\s*[:=：＝])/gi, '$1')
+  );
+  // Paired markup contains a value, unlike a standalone <placeholder>.
+  const paired = mapElements(plain, (start) => (assignedKey(plain, start) ? REDACTED : null));
+  const masked = redactSecrets(paired);
+  // A bare formatting tag is not a <placeholder>. Check the exposed text
+  // too, retaining original scopes whenever they did not hide a value.
+  const flat = masked
+    .replace(SCOPED_TAG_RE, '')
+    .replace(/<\/?(?:b|i|span|div|strong|em|p)(?![\w-])[^<>]*>/gi, '');
   if (flat !== masked) {
     const safe = redactSecrets(flat);
     if (safe !== flat) return safe;
@@ -285,7 +443,7 @@ function callName(word) {
 function formatInlineCode(code, particle, before) {
   const word = code.trim().replace(/^["']|["']$/g, '');
   if (!word) return ` ${particle}`;
-  if (redactSecrets(word) !== word) return ` ${particle}`;
+  if (word.includes(REDACTED) || redactSecrets(word) !== word) return ` ${particle}`;
   const spoken = particle ? SPOKEN_CHECKS.get(word.replace(/[ \t]+/g, ' ')) : undefined;
   if (spoken) return `${spoken}${particle}`;
   const hasCommitNoun = COMMIT_NOUN.test(before);
@@ -350,11 +508,9 @@ const SCOPED_NAMES = [...V5_SCOPED_TAGS].join('|');
 const SCOPED_TAG_RE = new RegExp(`</?(?:${SCOPED_NAMES})>`, 'g');
 const SCOPED_TOKEN_RE = new RegExp(`</?(${SCOPED_NAMES})>`, 'g');
 const EMPTY_SCOPE_RE = new RegExp(`<(${SCOPED_NAMES})>\\s*</\\1>`, 'g');
-const HTML_BLOCK = /<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 // Only an identifiable link destination takes precedence over scripted dialogue.
 const LINK_TARGET =
   /^(?:[a-z][\w+.-]*:\/\/|mailto:|tel:|#|(?:\.{0,2}|[a-z]:)[/\\])|^[^\s?#]+\.[a-z][a-z\d]*(?:[?#].*)?$/i;
-const SCRIPT_HTML_BLOCK = new RegExp(`(?!<(?:${SCOPED_NAMES})>)${HTML_BLOCK.source}`, 'gi');
 /** @param {string} target */
 function isDestination(target) {
   return LINK_TARGET.test(target.trim().replace(/\s+(?:"[^"]*"|'[^']*'|\([^()]*\))$/, ''));
@@ -596,6 +752,7 @@ function stripMarkup(
     kept.push(line);
   }
   const lines = kept.join('\n');
+  protectLabels ||= decoratedAssignment(lines);
   // Keep the value delimiters for the first redaction. Dropping a value
   // like `abc!` first would mask the following word in "Never deploy".
   const joined = protectLabels ? redactReply(lines, true) : lines;
@@ -603,6 +760,10 @@ function stripMarkup(
   const prose = joined.replace(
     /`+([^`\n]*)`+([ \t]*(?:から|まで|より|[はがをでにともへの]))?/g,
     (match, code, particle = '', offset = 0) => {
+      if (protectLabels && assignedKey(joined, offset)) {
+        codeChanged = true;
+        return REDACTED + particle;
+      }
       if (dropInlineCode) {
         codeChanged = true;
         return ` ${particle}`;
@@ -619,12 +780,16 @@ function stripMarkup(
     (protectLabels && !codeChanged) || (clean && !dropped && !codeChanged && prose === text)
       ? prose
       : redactReply(prose, protectLabels);
-  const noHtml = (direct ? safe : safe.split(REDACTED).join(' '))
-    .replace(keepScopes ? SCRIPT_HTML_BLOCK : HTML_BLOCK, ' ')
-    .replace(/<[^>]+>/g, (tag) => {
-      const scoped = /^<(\/?)([a-z][\w-]*)>$/.exec(tag);
-      return keepScopes && scoped && V5_SCOPED_TAGS.has(scoped[2]) ? tag : ' ';
-    });
+  const blocks = mapElements(
+    protectLabels ? safe : safe.split(REDACTED).join(' '),
+    (_start, name) => (keepScopes && V5_SCOPED_TAGS.has(name) ? null : ' ')
+  );
+  const noHtml = blocks.replace(/<[^<>]+>/g, (tag, offset) => {
+    const scoped = /^<(\/?)([a-z][\w-]*)>$/.exec(tag);
+    if (keepScopes && scoped && V5_SCOPED_TAGS.has(scoped[2])) return tag;
+    // Keep the value slot occupied through the last redaction pass.
+    return protectLabels && assignedKey(blocks, offset) ? REDACTED : ' ';
+  });
   const withoutPaths = stripPaths(
     mapLinks(noHtml, (match, label, _offset, _text, target) => {
       // In a script, [soft inhale](Are you awake?) is dialogue. Still strip
@@ -633,11 +798,12 @@ function stripMarkup(
       return match.startsWith('!') ? ' ' : label || match;
     }).replace(/https?:\/\/[^<\s()（）「」、。]+/g, ' ')
   );
-  const normalized = withoutPaths
-    .replace(/\b[\w-]+\.[a-z]{1,5}:\d+\b/gi, ' ')
-    // A manual countdown like "3. 2. 1." looks like an ordered list.
-    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|(\d+[.)]\s+))/gm, keepNumbers ? '$1' : '')
-    .replace(EMPHASIS, '$2')
+  const normalized = stripEmphasis(
+    withoutPaths
+      .replace(/(?<![\w-])[\w-]+\.[a-z]{1,5}:\d+\b/gi, ' ')
+      // A manual countdown like "3. 2. 1." looks like an ordered list.
+      .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|(\d+[.)]\s+))/gm, keepNumbers ? '$1' : '')
+  )
     .replace(new RegExp(`(?:${PICTOGRAPHS.source})+[ \\t]+`, 'gu'), '\n')
     // A heart ends the persona's sentence: "終わったよ♡手で" would run together once it is dropped.
     .replace(
@@ -649,16 +815,29 @@ function stripMarkup(
   // before splitting or turning the underscore in API_KEY into a space.
   // Strip delivery scopes before the final assignment check, while keys
   // such as API_KEY still contain their underscores.
-  const masked = direct ? redactSecrets(normalized.replace(SCOPED_TAG_RE, '')) : normalized;
+  const plain = normalized.replace(SCOPED_TAG_RE, '');
+  // Unwrap direct script words before the last privacy check. Keep the
+  // marker intact until after that check, just like ordinary speech.
+  const flat =
+    direct && keepScopes
+      ? plain.replace(/\[([^\]\n]*)\]/g, (tag, label) =>
+          tag === REDACTED ? tag : isTag?.(tag) ? '' : label
+        )
+      : plain;
+  const checked = protectLabels ? redactSecrets(flat) : flat;
+  const masked = direct || checked !== flat ? checked : normalized;
   if (
     direct &&
     masked.includes(REDACTED) &&
     !/[\p{L}\p{N}]/u.test(
-      masked.replace(/["'「」『』“”‘’]?[\w-]+["'「」『』“”‘’]?\s*[:=：＝]\s*\[REDACTED\]/g, '')
+      masked.replace(
+        /(?<![\w-])["'「」『』“”‘’]?[\w-]+["'「」『』“”‘’]?\s*[:=：＝]\s*\[REDACTED\]/g,
+        ''
+      )
     )
   )
     return '';
-  const cleaned = direct ? masked.split(REDACTED).join(' ') : masked;
+  const cleaned = protectLabels ? masked.split(REDACTED).join(' ') : masked;
   const preserveCase = direct;
   return (
     cleaned
@@ -964,8 +1143,7 @@ export function directScript(text, isTag, language) {
     direct: true,
     isTag,
   });
-  const spoken = prose.replace(/\[([^\]\n]*)\]/g, (tag, label) => (isTag(tag) ? '' : label));
-  return directRequests(spoken, Infinity, language);
+  return directRequests(prose, Infinity, language);
 }
 
 /**

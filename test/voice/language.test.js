@@ -2,7 +2,8 @@ import { test, expect, vi, afterEach } from 'vitest';
 import { loadConfig } from '../../src/voice/config.js';
 import { toSpeech } from '../../src/voice/speech.js';
 import { approvalLine } from '../../src/daemon/approval.js';
-import { heardMandarin, sayLine, speakJob } from '../../src/voice/say.js';
+import { voxInput } from '../../src/voice/vox.js';
+import { heardAll, heardMandarin, sayLine, speakJob } from '../../src/voice/say.js';
 import { selectProgress } from '../../src/voice/hook.js';
 import { bubbleLines } from '../../src/daemon/avatar.js';
 import * as workers from '../../src/voice/english.js';
@@ -385,4 +386,158 @@ test('matches the final occurrence of a repeated ending within each Mandarin sen
   expect(
     heardMandarin(line + '我會再查。', heard.replace('没通过', '通过') + '我会再查。', 0.65)
   ).toBe(false);
+});
+
+test.each([
+  ['我先檢查一下 2 個檔案。', '我先检查下两个档案。'],
+  ['今年是 2026 年。', '今年是二零二六年。'],
+  ['今年是 2026年。', '今年是二〇二六年。'],
+  ['過了 10000年。', '过了一万年。'],
+  ['今年是 2026 年，還有 2 項。', '今年是二〇二六年，还有两项。'],
+])('accepts equivalent Mandarin numbers in %s', (expected, heard) => {
+  expect(heardMandarin(expected, heard, 0.65)).toBe(true);
+  expect(heardMandarin(heard, expected, 0.65)).toBe(true);
+});
+test.each([
+  ['今天跑了 11 下。', '今天跑了十下。'],
+  ['過了 10000年。', '过了一千年。'],
+  ['今年是 2026 年。', '今年是二〇二五年。'],
+  ['我先檢查一下 2 個檔案。', '我先检查下三个档案。'],
+])('rejects changed amounts in %s', (expected, heard) => {
+  expect(heardMandarin(expected, heard, 0.65)).toBe(false);
+});
+
+test.each(['en', 'zh'])(
+  'selects direct markup independently of the inactive Japanese engine for %s',
+  (language) => {
+    for (const model of ['drama-3-ja', 'irodori-tts-v5-pdd2', 'irodori-tts-40']) {
+      const config = loadConfig('stub', {
+        read: () => JSON.stringify({ tts: { model, language } }),
+      });
+      for (const tag of ['[soft inhale]', '[吐息]']) {
+        expect(sayLine(tag + ' Press [enter] and [ok].', config)).toMatchObject({
+          ok: true,
+          tag: null,
+          requests: ['Press enter and ok.'],
+        });
+      }
+      expect(sayLine('[whisper] Press [tab]. [pause] Done.', config)).toMatchObject({
+        tag: '[囁き]',
+        requests: ['Press tab. Done.'],
+      });
+      expect(sayLine('Press [space bar] to continue.', config)).toMatchObject({
+        requests: ['Press space bar to continue.'],
+      });
+      for (const text of [
+        '[API_KEY]: sampleValue',
+        'password [soft inhale]: sampleValue',
+        '__「password」__：sampleValue',
+        '***API_KEY：***「sampleValue twoParts」',
+      ]) {
+        const output = sayLine('Look. ' + text + ' Next.', config);
+        expect(output.ok).toBe(true);
+        expect(JSON.stringify(output)).not.toMatch(/sampleValue|twoParts/);
+        expect(JSON.stringify(output)).toContain('Next.');
+      }
+      expect(toSpeech('請輸入 password：<your-password> 後重新啟動。', config).join('')).toContain(
+        '後重新啟動。'
+      );
+    }
+  }
+);
+test('keeps temperature signs and units when comparing English and Mandarin speech', () => {
+  for (const [token, word] of [
+    ['mins', 'minutes'],
+    ['secs', 'seconds'],
+  ]) {
+    expect(
+      heardAll('Wait 5 ' + token + ' please.', 'Wait five ' + word + ' please.', 0.65, true)
+    ).toBe(true);
+    expect(heardAll('Wait 5 ' + token + ' please.', 'Wait five hours please.', 0.65, true)).toBe(
+      false
+    );
+  }
+  expect(JSON.parse(voxInput('降到 -.5°C。', false, 42)).input).toContain('负0.5摄氏度');
+  expect(heardMandarin('降到 -.5°C。', '降到负零点五摄氏度。', 0.65)).toBe(true);
+  expect(heardMandarin('降到 -.5°C。', '降到零点五摄氏度。', 0.65)).toBe(false);
+});
+test.each([
+  '他說"今天的工作完成了！"',
+  '「今天的工作完成了。」',
+  '今天的工作完成了！！',
+  '「今天的工作完成了！！」',
+])('keeps stops and closing marks on the Mandarin opener %s', async (first) => {
+  const tail = '接下來要看看這個設定。';
+  const take = vi
+    .spyOn(workers, 'englishTake')
+    .mockResolvedValue({ pcm: Buffer.alloc(48000 * 8, 2), rate: 48000 });
+  await speakJob(
+    { requests: [first + tail], harness: 'codex', progress: true },
+    { ...cfg('zh'), firstChunkChars: 8 },
+    { play: vi.fn(), isAlive: () => true, log: vi.fn() }
+  );
+  expect(take.mock.calls.map((c) => c[1])).toEqual([first, tail]);
+});
+
+test.each([
+  ['請按 1 下載檔案，按 2 返回。', '请按下载档案，按 2 返回。', false],
+  ['請按 1 下載檔案，按 2 返回。', '请按一下载档案，按二返回。', true],
+  ['請敲 1 下，再敲 2 下。', '请敲下，再敲 2 下。', false],
+  ['過了一千年。', '过了 1000 年。', true],
+  ['過了1000年。', '过了一千年。', true],
+  ['已經過了兩千年。', '已经过了 2000 年。', true],
+  ['一共有 2026 年。', '一共有二千零二十六年。', true],
+  ['今年是 2026年。', '今年是二〇二五年。', false],
+])('distinguishes fillers, digits, years and durations in %s versus %s', (expected, heard, ok) => {
+  expect(heardMandarin(expected, heard, 0.65)).toBe(ok);
+  expect(heardMandarin(heard, expected, 0.65)).toBe(ok);
+});
+
+test.each(['他說"今天的工作完成了！"', '「今天的工作完成了。」', '「今天的工作完成了！！」'])(
+  'keeps closing marks on Mandarin ASR retries for %s',
+  async (first) => {
+    const parts = [first, '接下來要看看這個設定。'];
+    const text = parts.join('');
+    const synth = vi
+      .spyOn(workers, 'englishTake')
+      .mockResolvedValue({ pcm: Buffer.alloc(48000 * 12, 2), rate: 48000 });
+    const heard = ['少了。', ...parts];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ text: heard.shift() }))
+    );
+    const onLine = vi.fn();
+    await speakJob({ requests: [text], tags: [null], harness: 'say' }, cfg('zh'), {
+      play: vi.fn(),
+      onLine,
+      log: vi.fn(),
+      isAlive: () => true,
+    });
+    expect(synth.mock.calls.map((c) => c[1])).toEqual([text, ...parts]);
+    expect(onLine.mock.calls.flat()).toEqual(parts);
+  }
+);
+
+test('English retains emphasized token counts but still masks numeric passwords', () => {
+  const text = 'Report total_tokens: **1200** remaining. password: **564823** Next.';
+  const config = cfg('en');
+  for (const result of [toSpeech(text, config), sayLine(text, config)]) {
+    expect(JSON.stringify(result)).toContain('1200');
+    expect(JSON.stringify(result)).not.toContain('564823');
+  }
+});
+
+test.each([
+  ['請敲 1 下，再敲 2 下。', '请敲一下，再敲两下。', true],
+  ['請敲 1 下，再敲 2 下。', '请敲下，再敲两下。', false],
+  ['我先檢查一下 2 個結果。', '我先检查下两个结果。', true],
+  ['我先檢查一下 2 個結果。', '我先检查下三个结果。', false],
+])('counts an explicit single action and distinguishes a filler in %s', (a, b, ok) => {
+  expect(heardMandarin(a, b, 0.65)).toBe(ok);
+  expect(heardMandarin(b, a, 0.65)).toBe(ok);
+});
+test('speaks the circle in a Mandarin year as zero without changing the bubble', () => {
+  const text = '今年是二〇二六年。';
+  expect(JSON.parse(voxInput(text, false, 42)).input).toContain('二零二六年');
+  expect(toSpeech(text, cfg('zh'))).toEqual([text]);
 });

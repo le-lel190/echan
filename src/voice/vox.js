@@ -90,9 +90,11 @@ export function mandarinMood(text) {
 export function voxInput(text, quiet, seed, autoStyle = false, mood) {
   // Vox can drop a zero at a thousands separator or misread a
   // negative temperature. Leave punctuation between clauses intact.
-  const line = ungroup(simplifyMandarin(text)).replace(
-    /(?<!\w)[−-](\d+(?:\.\d+)?)\s*°\s*([cf])\b/gi,
-    (_, n, unit) => '负' + n + (unit.toLowerCase() === 'c' ? '摄氏度' : '华氏度')
+  // Vox pronounces 零 reliably in years written with the ideographic zero.
+  const line = ungroup(simplifyMandarin(text).replaceAll('〇', '零')).replace(
+    /(?<!\w)[−-](\d+(?:\.\d+)?|\.\d+)\s*°\s*([cf])\b/gi,
+    (_, n, unit) =>
+      '负' + (n.startsWith('.') ? '0' + n : n) + (unit.toLowerCase() === 'c' ? '摄氏度' : '华氏度')
   );
   const direction = quiet
     ? whisper

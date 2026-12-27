@@ -1317,6 +1317,64 @@ describe('createDaemon', () => {
     expect(makeSink).toHaveBeenCalledWith(config, true);
   });
 
+  it.each(['stop', 'close'])(
+    'unblocks a pending preview on %s without waiting for engine startup',
+    async (action) => {
+      const ready = Promise.withResolvers();
+      const entered = Promise.withResolvers();
+      let asr = config.asr;
+      const { daemon, spoken } = setup({
+        loadVoiceConfig: () => ({ ...config, language: 'zh', asr }),
+        engineUp: async () => false,
+        startEngine: async () => {
+          entered.resolve(undefined);
+          await ready.promise;
+          return false;
+        },
+      });
+      open.push(daemon);
+      const pending = daemon.say({ text: '先前的測試。' }, true);
+      await entered.promise;
+      try {
+        if (action === 'stop') daemon.stop();
+        else daemon.close();
+        const cancelled = vi.fn();
+        pending.then(cancelled);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(cancelled).toHaveBeenCalledWith({ ok: false, error: 'say cancelled' });
+        if (action === 'stop') {
+          asr = null;
+          const next = await daemon.say({ text: '新的測試。' }, true);
+          expect(next.ok && (await next.done)).toEqual({ spoken: true });
+          expect(spoken).toEqual(['新的測試。']);
+        }
+      } finally {
+        ready.resolve(undefined);
+        await pending;
+      }
+    }
+  );
+
+  it.each(['en', 'zh'])(
+    'skips the Japanese engine for %s manual speech without ASR',
+    async (language) => {
+      const engineUp = vi.fn(async () => false);
+      const { daemon } = setup({
+        loadSwitches: manual,
+        engineUp,
+        loadVoiceConfig: () => ({
+          ...config,
+          language: /** @type {'en'|'zh'} */ (language),
+          asr: null,
+        }),
+      });
+      open.push(daemon);
+      const reply = await daemon.say({ text: 'Ready.' });
+      expect(reply.ok && (await reply.done)).toEqual({ spoken: true });
+      expect(engineUp).not.toHaveBeenCalled();
+    }
+  );
+
   it.each(['stop', 'close', 'control', 'voice'])(
     'cancels pending say on %s during startup',
     async (action) => {

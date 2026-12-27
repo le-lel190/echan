@@ -107,6 +107,21 @@ export function createDaemon(deps) {
     return wait ? startingEngine : false;
   }
 
+  /** A preview or manual line can be cancelled while a shared engine is loading.
+   * Leave the startup available to later callers, but free the queue immediately.
+   * @param {import('../voice/config.js').VoiceConfig} config */
+  async function sayEngine(config) {
+    if (config.language !== 'ja' && !config.asr) return true;
+    const interrupted = Promise.withResolvers();
+    const cancel = () => interrupted.resolve(false);
+    waiting.add(cancel);
+    try {
+      return await Promise.race([upOrStart(config.port), interrupted.promise]);
+    } finally {
+      waiting.delete(cancel);
+    }
+  }
+
   /**
    * Only one queued reply can be waiting here. An approval supersedes that reply,
    * but the engine keeps starting for the next job.
@@ -610,7 +625,7 @@ export function createDaemon(deps) {
           .then(async () => {
             const cancelled = () => answer({ ok: false, error: 'say cancelled' });
             if (!activeSwitches()) return cancelled();
-            const up = await upOrStart(config.port);
+            const up = await sayEngine(config);
             const enabled = activeSwitches();
             if (!enabled) return cancelled();
             if (!up) {

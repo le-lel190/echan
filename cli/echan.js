@@ -14,7 +14,7 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import path from 'node:path';
-import { NotRunningError, request } from '../src/shared/client.js';
+import { NotRunningError, request, stopDaemon } from '../src/shared/client.js';
 import {
   daemonSocketPath,
   dataDir,
@@ -29,7 +29,12 @@ import {
 } from '../src/shared/paths.js';
 import { loadJson } from '../src/shared/store.js';
 import { mergeUserCues, motionSet } from '../src/shared/motions.js';
-import { setFlag, updateConfig, updateTtsConfig } from '../src/shared/config.js';
+import {
+  migrateLegacyConfigSafely,
+  setFlag,
+  updateConfig,
+  updateTtsConfig,
+} from '../src/shared/config.js';
 import {
   BUILTIN_MODEL,
   configuredModelName,
@@ -406,6 +411,23 @@ async function interruptVoice(deps) {
   return res && res.status !== 200 ? failed(deps, res) : code;
 }
 
+/** A language write must not create a partial tts object before migration.
+ * Keep the legacy source and daemon in the same profile as the voice CLI.
+ * @param {Deps} deps */
+async function migrateVoiceSettings(deps) {
+  const file = settingsFileOf(deps);
+  const env = deps.env ?? process.env;
+  const dir = env.ECHAN_VOICE_DIR || path.join(deps.root ?? ROOT, 'src', 'voice');
+  await migrateLegacyConfigSafely(
+    file,
+    {
+      legacyVoiceFile: path.join(dir, 'config.json'),
+      stateFile: path.join(path.dirname(file), 'state.json'),
+    },
+    () => stopDaemon(cliCtx(deps))
+  );
+}
+
 /** @param {string[]} args @param {Deps} deps */
 async function runVoice(args, deps) {
   const [sub] = args;
@@ -414,12 +436,14 @@ async function runVoice(args, deps) {
   if (sub === 'language') {
     const file = settingsFileOf(deps);
     if (args.length === 1) {
+      await migrateVoiceSettings(deps);
       deps.out('Voice language: ' + loadConfig(file).language);
       return 0;
     }
     const language = args[1];
     if (args.length !== 2 || !Object.hasOwn(VOICE_LANGUAGES, language))
       throw new UsageError('voice language [ja|en|zh]');
+    await migrateVoiceSettings(deps);
     updateTtsConfig(
       file,
       (tts) => {
@@ -434,6 +458,7 @@ async function runVoice(args, deps) {
     return 0;
   }
   if (sub === 'test') {
+    await migrateVoiceSettings(deps);
     const config = loadConfig(settingsFileOf(deps));
     const text = args.slice(args[1] === '--harness' ? 3 : 1).join(' ');
     if (config.language !== 'ja') {

@@ -27,6 +27,7 @@ import { DRAMA_TAGS } from './drama-tags.js';
 import {
   balanceScopes,
   directScript,
+  DELIVERY_EVENTS,
   hasLinkTarget,
   scriptRequests,
   V5_SCOPED_TAGS,
@@ -314,8 +315,12 @@ function firstEnglishSentence(requests, target) {
  * @param {string} input
  * @returns {string[] | null}
  */
-function retryPieces(input, english = false) {
-  const raw = english ? englishSentences(input) : (input.match(/[^。！？!?]+[。！？!?]*/g) ?? []);
+function retryPieces(input, english = false, mandarin = false) {
+  const raw = english
+    ? englishSentences(input)
+    : mandarin
+      ? (input.match(/[^。！？!?]+(?:[。！？!?]+[」』）)】］\]”’"']*)?/gu) ?? [])
+      : (input.match(/[^。！？!?]+[。！？!?]*/g) ?? []);
   if (raw.length <= 1) return null;
   const pieces = balanceScopes(raw);
   return pieces.length > 1 ? pieces : null;
@@ -508,7 +513,7 @@ async function speakOne(text, tag, deps, log, splitRetry = false) {
     // A joined request is remade one sentence at a time on its first failure:
     // the first short take is ready quickly, avoiding long retry silence.
     if (attempt < MAX_RETRIES) {
-      const pieces = retryPieces(text, deps.english);
+      const pieces = retryPieces(text, deps.english, deps.mandarin);
       if (pieces) {
         for (const piece of pieces) {
           if (!alive()) return;
@@ -732,6 +737,33 @@ export function sayLine(text, config) {
   const first = text.match(LEADING_TAG)?.[0] ?? null;
   const lead =
     config.language !== 'ja' && first && hasLinkTarget(text, first.length) ? null : first;
+  if (config.language !== 'ja') {
+    // English and Mandarin never interpret the inactive Japanese model's free tags.
+    const directTag = (/** @type {string} */ candidate) =>
+      Object.hasOwn(STYLE_DEFAULTS.tags, candidate) || DELIVERY_EVENTS.has(candidate);
+    const tag =
+      lead === '[whisper]' || lead === '[whispers]'
+        ? '[囁き]'
+        : lead === '[gentle]'
+          ? '[優しく]'
+          : lead;
+    const supported = tag && Object.hasOwn(STYLE_DEFAULTS.tags, tag);
+    if (tag && !directTag(tag)) {
+      return {
+        ok: false,
+        error: 'unknown voice tag ' + tag,
+        fix: 'use [whisper], [gentle] or an E-chan tag',
+      };
+    }
+    const requests = directScript(
+      lead ? text.slice(lead.length).trimStart() : text,
+      directTag,
+      config.language
+    );
+    if (!requests.length)
+      return { ok: false, error: 'nothing to speak', fix: 'give a spoken line' };
+    return { ok: true, requests, tag: supported ? tag : null };
+  }
   const v5 = config.engine === 'irodori' && irodoriVersion(config.model) === 5;
   const mapping = config.irodori[irodoriVersion(config.model) === 5 ? 'tagMap' : 'tagEmoji'];
   const allowed =
@@ -745,30 +777,6 @@ export function sayLine(text, config) {
     (v5 && isV5FreeTag(candidate)) || (config.engine === 'drama' && DRAMA_TAGS.has(candidate));
   /** @param {string} candidate */
   const isTag = (candidate) => nativeTag(candidate) || allowed.includes(candidate);
-  if (config.language !== 'ja') {
-    const tag =
-      lead === '[whisper]' || lead === '[whispers]'
-        ? '[囁き]'
-        : lead === '[gentle]'
-          ? '[優しく]'
-          : lead;
-    const supported = tag && Object.hasOwn(STYLE_DEFAULTS.tags, tag);
-    if (tag && !supported && !isTag(tag)) {
-      return {
-        ok: false,
-        error: 'unknown voice tag ' + tag,
-        fix: 'use [whisper], [gentle] or an E-chan tag',
-      };
-    }
-    const requests = directScript(
-      lead ? text.slice(lead.length).trimStart() : text,
-      (candidate) => isTag(candidate) || isV5FreeTag(candidate),
-      config.language
-    );
-    if (!requests.length)
-      return { ok: false, error: 'nothing to speak', fix: 'give a spoken line' };
-    return { ok: true, requests, tag: supported ? tag : null };
-  }
   const tag = lead && allowed.includes(lead) ? lead : null;
   if (lead && !tag && !nativeTag(lead)) {
     return {
@@ -1113,8 +1121,9 @@ export async function speakJob(job, config, { play, onLine, isAlive, log }) {
           directLines = firstEnglishSentence(requests, config.firstChunkChars);
         else if (requests[0]?.length > config.firstChunkChars) {
           // Keep a short Mandarin opening in one performance, avoiding a second pitch reset.
-          const first = requests[0].match(/^(.{5,}?[。！？])(.{6,})$/u);
-          if (first) directLines = [first[1], first[2], ...requests.slice(1)];
+          const first = requests[0].match(/^(.{5,}?[。！？][。！？」』）)】］\]”’"']*)(.*)$/u);
+          if (first && first[2].length >= 6)
+            directLines = [first[1], first[2], ...requests.slice(1)];
         }
       }
       await speakAll(directLines, {

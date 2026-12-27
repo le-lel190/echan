@@ -47,6 +47,10 @@ function normalize(text) {
       // Qwen can spell the same spoken word differently.
       .replaceAll('字型', '字形')
       .replaceAll('两', '二')
+      .replaceAll('〇', '零')
+      // Only allow omission of an idiomatic 一 after a conversational verb.
+      // Counts such as 敲一下 and the key in 按 1 下載 remain significant.
+      .replace(/(查|看|试|想|确认|等|核对|测|了解|比较|验证|问)一下(?!载)/g, '$1下')
       .replaceAll('零下', '负')
       .replace(/百分之百(?![一二三四五六七八九十])/g, '百分之一百')
       .replace(/(?<=\d),(?=\d{3}\b)/g, '')
@@ -57,10 +61,11 @@ function normalize(text) {
       .replace(/°\s*f\b/g, '华氏度')
       // Group long counts and their digit-by-digit readings identically.
       // Leading zeros remain significant for identifiers.
-      .replace(/(?<![点零一二三四五六七八九])[零一二三四五六七八九]{5,}/g, (s) =>
-        Array.from(s, (d) => digits.indexOf(d)).join('')
+      // Years may be read digit by digit or as a duration ("1000 年" / 一千年).
+      .replace(
+        /(?<![点零一二三四五六七八九])[零一二三四五六七八九]{4}(?=\s*年)|(?<![点零一二三四五六七八九])[零一二三四五六七八九]{5,}/g,
+        (s) => Array.from(s, (d) => digits.indexOf(d)).join('')
       )
-      .replace(/(\d{4})(?=年)/g, digitString)
       .replace(/\d+(?:\.\d+)?/g, number)
       .replace(/([零一二三四五六七八九十百千万亿])\s*个(?=\s*小时)/g, '$1')
       .replace(

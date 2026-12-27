@@ -44,9 +44,11 @@ const units = new Map(
     ms: 'millisecond',
     s: 'second',
     sec: 'second',
+    secs: 'second',
     h: 'hour',
     hr: 'hour',
     min: 'minute',
+    mins: 'minute',
     hrs: 'hour',
     kb: 'kilobyte',
     mb: 'megabyte',
@@ -68,6 +70,7 @@ export function englishWords(text) {
       .normalize('NFKD')
       .replace(/\p{M}/gu, '')
       .toLowerCase()
+      .replace(/\bit['’]s\b/g, 'it is')
       .replace(/['’]/g, '')
       .replace(/\bshino[whb]?\b/g, 'shino')
       .replace(/\btail[\s-]+scale\b/g, 'tailscale')
