@@ -170,3 +170,10 @@ test('uses explicit interpreter, cache and whisper weights without shell parsing
     expect.stringMatching(/whisper\.voice\.gguf$/),
   ]);
 });
+
+test('only the Drama whisper worker receives the selected speech device', () => {
+  expect(workerCommand('speech', true, 'gpu 0')).toEqual(
+    expect.arrayContaining(['--device', 'gpu 0'])
+  );
+  expect(workerCommand('speech', false, 'gpu 0')).not.toContain('--device');
+});

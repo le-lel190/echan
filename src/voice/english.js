@@ -19,8 +19,8 @@ export function kittenPaths() {
   return { python, cache };
 }
 
-/** @param {string} speech @param {boolean} whisper */
-export function workerCommand(speech, whisper) {
+/** @param {string} speech @param {boolean} whisper @param {string|null} [device] */
+export function workerCommand(speech, whisper, device) {
   if (whisper) {
     const model =
       process.env.ECHAN_ENGLISH_DRAMA ||
@@ -29,8 +29,9 @@ export function workerCommand(speech, whisper) {
       speech,
       'worker',
       model,
+      ...(device ? ['--device', device] : []),
       '--add-voice',
-      'echan=' + path.join(folder, 'voices', 'echan-en-whisper.voice.gguf'),
+      'echan=' + path.join(folder, 'voices', 'english', 'echan-en-whisper.voice.gguf'),
     ];
   }
   const { python, cache } = kittenPaths();
@@ -168,13 +169,13 @@ export function stopEnglish() {
 }
 
 /**
- * @param {Pick<import('./config.js').VoiceConfig,'speech'|'synthTimeoutMs'>} config
+ * @param {Pick<import('./config.js').VoiceConfig,'speech'|'synthTimeoutMs'> & { device?: string | null }} config
  * @param {string} text @param {boolean} whisper @param {number|undefined} seed
  * @param {()=>boolean} alive
  */
 export async function englishTake(config, text, whisper, seed, alive) {
   if (!alive()) throw Error('cancelled');
-  const command = workerCommand(config.speech, whisper);
+  const command = workerCommand(config.speech, whisper, config.device);
   const ticket = ++generation;
   if (
     worker &&

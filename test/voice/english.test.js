@@ -433,3 +433,32 @@ describe('opt-in English', () => {
     }
   );
 });
+
+test('English QA folds accents and keeps repeated final words before contractions', () => {
+  expect(heardAll('Ete.', 'Été.', 0.65, true)).toBe(true);
+  expect(heardAll('We are on it. It is ready.', "We are on it. It's ready.", 0.65, true)).toBe(
+    true
+  );
+  expect(heardAll('We are on it. It’s ready.', 'We are on it. It is ready.', 0.65, true)).toBe(
+    true
+  );
+  expect(heardAll('We are on it. It is ready.', "We are on. It's ready.", 0.65, true)).toBe(false);
+});
+
+test.each(['[囁き]<slow>[sigh](3、2、1。)</slow>', '[囁き][concerned]<slow>(3、2、1。)</slow>'])(
+  'a native countdown with %s still uses the Japanese engine',
+  (text) => {
+    const ja = loadConfig('stub', {
+      read: () => JSON.stringify({ tts: { model: 'irodori-tts-v5-pdd2' } }),
+    });
+    expect(sayLine(text, { ...ja, english: true })).toEqual(sayLine(text, ja));
+  }
+);
+
+test('free-form v5 dialogue remains native in an English-enabled profile', () => {
+  const ja = loadConfig('stub', {
+    read: () => JSON.stringify({ tts: { model: 'irodori-tts-v5-pdd2' } }),
+  });
+  const text = '[囁き]<slow>[tired](Hello!)</slow>';
+  expect(sayLine(text, { ...ja, english: true })).toEqual(sayLine(text, ja));
+});

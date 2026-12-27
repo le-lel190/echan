@@ -87,7 +87,7 @@ node cli/echan.js control off
 
 The bundled reference files are synthetic E-chan clips. Normal speech uses
 `src/voice/voices/echan-en-ref34.wav` and the matching transcript in
-`kitten.py`. The whisper uses `echan-en-whisper.voice.gguf`. Neither
+`kitten.py`. The whisper uses `src/voice/voices/english/echan-en-whisper.voice.gguf`. Neither
 overwrites the imported voice library or the Japanese speaker selection.
 
 ---

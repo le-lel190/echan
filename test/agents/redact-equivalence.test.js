@@ -41,6 +41,14 @@ function legacyIsNumericTokenCount(name, value) {
 /** @param {string} value */
 function legacyIsReference(value) {
   const unquoted = /^(["']).*\1$/s.test(value) ? value.slice(1, -1) : value;
+  // Intentional difference from the old prefix check: text glued to a
+  // marker is part of the value. Keep comparing every generated sample.
+  if (unquoted.startsWith('[REDACTED')) {
+    return (
+      unquoted.startsWith(REDACTED) &&
+      [...unquoted.slice(REDACTED.length)].every((c) => '.!?;:，。：；！？,}])）】'.includes(c))
+    );
+  }
   return LEGACY_REFERENCE_VALUE.test(unquoted);
 }
 
@@ -176,6 +184,8 @@ describe('redactSecrets equivalence', () => {
     '`API_KEY=foo`',
     'TOKEN_PERSONAL=secretvalue123',
     'GITHUB_TOKEN=[REDACTED]',
+    'token=[REDACTED]. Next.',
+    'token=[REDACTED]sampleValue Next.',
     'https://user:pass@api.example.invalid/v1?invite=reader@example.invalid',
     'Authorization: Bearer abc.def Basic dXNlcjpwYXNz',
     'no secret patterns at all, just prose.',
@@ -183,7 +193,7 @@ describe('redactSecrets equivalence', () => {
     expect(redactSecrets(text)).toBe(legacyRedactSecrets(text));
   });
 
-  test('matches the legacy rules over a deterministic fuzz corpus', () => {
+  test('matches the marker-hardened reference over a deterministic fuzz corpus', () => {
     const samples = fuzzSamples(500);
     for (const text of samples) {
       const expected = legacyRedactSecrets(text);

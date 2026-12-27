@@ -28,6 +28,7 @@ import {
   balanceScopes,
   englishProse,
   englishScript,
+  DELIVERY_EVENTS,
   hasLinkTarget,
   scriptRequests,
   V5_SCOPED_TAGS,
@@ -329,16 +330,17 @@ export function heardAll(input, heard, minCoverage = DEFAULT_ASR_MIN_COVERAGE, e
         .normalize('NFKD')
         .replace(/\p{M}/gu, '')
         .toLowerCase()
+        .replace(/\bit['’]s\b/g, 'it is')
         .replace(/['’]/g, '')
         .replace(/\bshino[whb]?\b/g, 'shino')
         .match(/[a-z0-9]+/g) ?? [];
     /** @type {string[]} */
     const got = words(heard);
-    if (!got.length || heardCoverage(input, heard) < minCoverage) return false;
+    const expected = words(input);
+    if (!got.length || got.join('').length < expected.join('').length * minCoverage) return false;
     let next = 0;
     // Require every occurrence of sentence-ending words, in order. A
     // later "wait" in "Wait. We cannot wait..." cannot cover both.
-    const expected = words(input);
     const tails = new Set(englishSentences(input).map((sentence) => words(sentence).at(-1)));
     for (const word of expected) {
       if (!tails.has(word)) continue;
@@ -708,7 +710,12 @@ export function sayLine(text, config) {
     // where the Japanese parser may otherwise treat it as link syntax.
     const requests = englishScript(
       lead ? text.slice(lead.length).trimStart() : text,
-      (candidate) => isTag(candidate) || isV5FreeTag(candidate)
+      (candidate) => isTag(candidate) || isV5FreeTag(candidate),
+      (candidate) =>
+        allowed.includes(candidate) ||
+        DRAMA_TAGS.has(candidate) ||
+        DELIVERY_EVENTS.has(candidate) ||
+        Object.values(config.irodori.tagMap).includes(candidate)
     );
     if (requests) {
       const tag = englishTag;
