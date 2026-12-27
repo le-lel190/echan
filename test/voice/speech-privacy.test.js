@@ -249,3 +249,105 @@ test('long marker runs remain bounded when shaping speech', () => {
   expect(lines.join(' ')).toContain('Next.');
   expect(performance.now() - start).toBeLessThan(300);
 });
+
+test('retains emphasized numeric token counts while protecting numeric secrets', () => {
+  const text = 'Report total_tokens: **1200** remaining. password: **564823** Next.';
+  const cfg = voice();
+  for (const result of [redactReply(text, true), toSpeech(text, cfg), sayLine(text, cfg)]) {
+    expect(JSON.stringify(result)).toContain('1200');
+    expect(JSON.stringify(result)).not.toContain('564823');
+  }
+});
+
+test.each([
+  'Your secret: PIN = **564823**.',
+  '<strong>password:</strong> [sampleValue secondPart](./doc)',
+  'password: [pause] [sampleValue secondPart](./doc)',
+  'Authorization: Basic _sampleValue_',
+  'Authorization: Basic `sampleValue`',
+  'Authorization: Basic <code>sampleValue</code>',
+  'password: <br>[pause] sampleValue',
+  'password: <br>**sampleValue secondPart**',
+  'password: _sample_value secondPart_',
+])('masks compound formatting around %s', (assignment) => {
+  const text = 'Look. ' + assignment + ' Next.';
+  const cfg = voice();
+  const picked = selectProgress(
+    { harness: 'dsh', event: 'post_tool', raw: { last_assistant_message: text } },
+    cfg,
+    { isPlaying: () => false, readState: () => ({}) }
+  );
+  expect(picked.ok).toBe(true);
+  if (!picked.ok) return;
+  for (const result of [
+    picked.redacted,
+    picked.requests,
+    sayLine(text, cfg),
+    toSpeech(text, cfg),
+  ]) {
+    expect(JSON.stringify(result)).not.toMatch(/564823|sampleValue|sample_value|secondPart/);
+    expect(JSON.stringify(result)).toContain('Next.');
+  }
+});
+test.each([true, false])(
+  'keeps formatted usage counters in display and speech when English is %s',
+  (english) => {
+    const text = '確認したよ。合計 total_tokens: **1200**. Done.';
+    const cfg = voice('irodori-tts-v5-pdd2', english);
+    expect(redactReply(text, english)).toContain('1200');
+    expect(toSpeech('合計 total_tokens: **1200** でした。', cfg).join('')).toContain('1200');
+    expect(redactReply('Report total_tokens: **1200** remaining.', english)).toContain('1200');
+  }
+);
+
+test.each([
+  'password: ``sample`value secondPart``',
+  'password: _sampleValue secondPart_です。',
+  'Your secret: **PIN** = 564823.',
+  '**Authorization:** Basic `sampleValue`',
+  'Authorization: Basic [pause] sampleValue',
+  'Bearer `sampleValue`',
+  'password: <br>[soft inhale] ``sample`value secondPart``',
+])('keeps nested and quoted credentials out of both delivery modes for %s', (item) => {
+  for (const english of [true, false]) {
+    const text = '確認したよ。' + item + ' 次も確認します。';
+    const cfg = voice('irodori-tts-v5-pdd2', english);
+    const progress = selectProgress(
+      { harness: 'dsh', event: 'post_tool', raw: { last_assistant_message: text } },
+      cfg,
+      { isPlaying: () => false, readState: () => ({}) }
+    );
+    expect(progress.ok).toBe(true);
+    if (!progress.ok) continue;
+    for (const value of [
+      progress.redacted,
+      progress.requests,
+      sayLine(text, cfg),
+      toSpeech(text, cfg),
+    ]) {
+      const output = JSON.stringify(value);
+      expect(output).not.toMatch(/sampleValue|secondPart|564823/);
+      expect(output).toContain('次も確認します');
+    }
+  }
+});
+test.each(['Report (total_tokens: **1200**). Done.', '合計 total_tokens: **1200**でした。'])(
+  'preserves the boundary of a formatted count in %s',
+  (text) => {
+    const cfg = voice();
+    for (const value of [redactReply(text, true), toSpeech(text, cfg), sayLine(text, cfg)]) {
+      expect(JSON.stringify(value)).toContain('1200');
+      expect(JSON.stringify(value)).toContain(text.includes('Report') ? '). Done' : 'でした。');
+    }
+  }
+);
+
+test('nested assignment labels protect their own values without disclosing opaque assignments', () => {
+  expect(redactSecrets('Your secret: PIN = 564823. Next.')).toBe(
+    'Your secret: PIN = [REDACTED] Next.'
+  );
+  expect(redactSecrets('secret: TOKEN = sampleValue Next.')).toBe(
+    'secret: TOKEN = [REDACTED] Next.'
+  );
+  expect(redactSecrets('secret: TOKEN=sampleValue Next.')).toBe('secret: [REDACTED] Next.');
+});
