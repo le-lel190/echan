@@ -34,6 +34,145 @@ function io(over = {}) {
 const json = (/** @type {string} */ file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('echan voice', () => {
+  it('migrates pending English before deciding whether to enable speech', async () => {
+    const prepare = vi.fn().mockRejectedValue(Error('cancelled'));
+    const t = io({ prepare });
+    writeFileSync(t.deps.settingsFile, JSON.stringify({ voice: false }));
+    mkdirSync(path.join(t.dir, 'voice'));
+    writeFileSync(
+      path.join(t.dir, 'voice', 'config.json'),
+      JSON.stringify({ english: true, model: 'irodori-tts-v5' })
+    );
+    expect(await main(['voice', 'on'], t.deps)).toBe(1);
+    expect(prepare).toHaveBeenCalledWith('en', expect.anything());
+    expect(json(t.deps.settingsFile)).toMatchObject({
+      voice: false,
+      tts: { english: true, model: 'irodori-tts-v5' },
+    });
+  });
+  it('honors a later voice off even when the initial switch already read false', async () => {
+    const file = path.join(fresh(), 'config.json');
+    writeFileSync(file, JSON.stringify({ voice: false, tts: { language: 'zh' } }));
+    const t = io({
+      settingsFile: file,
+      prepare: async () => {
+        await main(['voice', 'off'], io({ settingsFile: file }).deps);
+      },
+    });
+    expect(await main(['voice', 'on'], t.deps)).toBe(1);
+    expect(t.spawned).toEqual([]);
+    expect(json(file).voice).toBe(false);
+  });
+  it('drops pending English whisper text after a concurrent switch to Mandarin', async () => {
+    const file = path.join(fresh(), 'config.json');
+    const first = { control: true, voice: true, tts: { language: 'en' } };
+    writeFileSync(file, JSON.stringify(first));
+    const t = io({
+      settingsFile: file,
+      prepare: async () =>
+        writeFileSync(file, JSON.stringify({ ...first, tts: { language: 'zh' } })),
+    });
+    expect(await main(['say', '[whisper] Good night.'], t.deps)).toBe(1);
+    expect(t.request).not.toHaveBeenCalled();
+  });
+  it('enables a previously selected voice only after a successful setup and engine start', async () => {
+    const prepare = vi.fn();
+    const t = io({
+      prepare,
+      /** @type {typeof import('../src/voice/voice.js').activatePrepared} */
+      activate: async (_args, check, commit) => {
+        check();
+        commit();
+        return 0;
+      },
+    });
+    writeFileSync(t.deps.settingsFile, JSON.stringify({ voice: false, tts: { language: 'en' } }));
+    expect(await main(['voice', 'on'], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledWith('en', expect.anything());
+    expect(json(t.deps.settingsFile)).toEqual({ voice: true, tts: { language: 'en' } });
+  });
+  it('selects English with voice on only after success and keeps the Japanese preferences', async () => {
+    const prepare = vi.fn();
+    const t = io({ prepare });
+    const saved = { model: 'irodori-tts-v5', voice: 'echan-calm' };
+    writeFileSync(t.deps.settingsFile, JSON.stringify({ voice: true, tts: saved }));
+    expect(await main(['voice', 'language', 'en'], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledWith('en', expect.anything());
+    expect(json(t.deps.settingsFile)).toEqual({ voice: true, tts: { ...saved, language: 'en' } });
+    expect(await main(['voice', 'language', 'ja'], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(json(t.deps.settingsFile).tts).toEqual({ ...saved, language: 'ja' });
+  });
+  it('prepares Drama only for explicit English whisper lines, never Japanese or Markdown', async () => {
+    const prepare = vi.fn();
+    const t = io({ prepare });
+    for (const language of ['ja', 'zh', 'en']) {
+      writeFileSync(
+        t.deps.settingsFile,
+        JSON.stringify({ control: true, voice: true, tts: { language } })
+      );
+      await main(['say', '[whisper](https://example.com) more'], t.deps);
+      await main(['say', 'Hello'], t.deps);
+      expect(prepare).not.toHaveBeenCalled();
+      await main(['say', '[囁き] Good night.'], t.deps);
+    }
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith('en-whisper', expect.anything());
+  });
+  it.each(['en', 'zh'])(
+    'refuses an unattended first %s setup without changing Japanese',
+    async (language) => {
+      const prepare = vi.fn().mockRejectedValue(Error('Voice setup cancelled.'));
+      const t = io({ prepare });
+      const initial = {
+        voice: true,
+        progress: true,
+        tts: { language: 'ja', voice: 'echan-calm', model: 'irodori-tts-v5' },
+      };
+      writeFileSync(t.deps.settingsFile, JSON.stringify(initial));
+      expect(await main(['voice', 'language', language], t.deps)).toBe(1);
+      expect(prepare).toHaveBeenCalledWith(language, expect.objectContaining({ yes: false }));
+      expect(json(t.deps.settingsFile)).toEqual(initial);
+      expect(t.spawned).toEqual([]);
+      expect(t.request).not.toHaveBeenCalled();
+    }
+  );
+  it('sets up once voice is enabled after a caption-only switch; cancellation keeps voice off', async () => {
+    const prepare = vi.fn().mockRejectedValue(Error('offline'));
+    const t = io({ prepare });
+    expect(await main(['voice', 'language', 'zh'], t.deps)).toBe(0);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(await main(['voice', 'on'], t.deps)).toBe(1);
+    expect(prepare).toHaveBeenCalledWith('zh', expect.anything());
+    expect(json(t.deps.settingsFile).voice).toBeFalsy();
+    expect(await main(['voice', 'language', 'ja'], t.deps)).toBe(0);
+    expect(await main(['voice', 'on'], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledTimes(1);
+  });
+  it('does not let a slow download replace a newer language selection', async () => {
+    const file = path.join(fresh(), 'config.json');
+    writeFileSync(file, JSON.stringify({ voice: true, tts: { language: 'zh' } }));
+    const prepare = vi.fn(async () =>
+      writeFileSync(file, JSON.stringify({ voice: true, tts: { language: 'ja' } }))
+    );
+    const t = io({ settingsFile: file, prepare });
+    expect(await main(['voice', 'language', 'en', '--yes'], t.deps)).toBe(1);
+    expect(prepare).toHaveBeenCalledWith('en', expect.objectContaining({ yes: true }));
+    expect(json(file).tts.language).toBe('ja');
+  });
+  it('allows setup without selecting a voice, and validates input', async () => {
+    const prepare = vi.fn();
+    const t = io({ prepare });
+    expect(await main(['voice', 'setup', 'en-whisper', '--yes'], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledWith('en-whisper', expect.objectContaining({ yes: true }));
+    expect(existsSync(t.deps.settingsFile)).toBe(false);
+    for (const args of [
+      ['setup', 'ja'],
+      ['setup', 'zh', '--no'],
+      ['language', 'ja', '--yes'],
+    ])
+      expect(await main(['voice', ...args], t.deps)).toBe(2);
+  });
   it('isolates language changes from the inherited voice folder', async () => {
     const external = fresh();
     const original = path.join(external, 'config.json');
@@ -136,17 +275,21 @@ describe('echan voice', () => {
     ['english', 'on'],
     ['english', 'off'],
   ])('voice %s %s stops standalone and daemon playback', async (sub, value) => {
-    const t = io();
+    const prepare = vi.fn();
+    const t = io({ prepare });
     if (value === 'off')
       writeFileSync(t.deps.settingsFile, JSON.stringify({ tts: { language: 'en' } }));
     expect(await main(['voice', sub, value], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledTimes(value === 'on' ? 1 : 0);
     expect(t.request).toHaveBeenCalledWith(expect.objectContaining({ path: '/v1/stop' }));
     expect(t.spawned.at(-1)?.at(-1)).toBe('stop');
   });
   it('stops after English setup even if English was selected when setup started', async () => {
-    const t = io();
+    const prepare = vi.fn();
+    const t = io({ prepare });
     writeFileSync(t.deps.settingsFile, JSON.stringify({ tts: { language: 'en' } }));
     expect(await main(['voice', 'english', 'on'], t.deps)).toBe(0);
+    expect(prepare).toHaveBeenCalledWith('en', expect.anything());
     expect(t.request).toHaveBeenCalledWith(expect.objectContaining({ path: '/v1/stop' }));
     expect(t.spawned.at(-1)?.at(-1)).toBe('stop');
   });

@@ -21,12 +21,17 @@ export function kittenPaths() {
   return { python, cache };
 }
 
+export function dramaPath() {
+  return (
+    process.env.ECHAN_ENGLISH_DRAMA ||
+    path.join(os.homedir(), 'Models', 'drama-3', 'Drama-35B-A3B-v3-Q4_K.gguf')
+  );
+}
+
 /** @param {string} speech @param {boolean} whisper @param {string|null} [device] */
 export function workerCommand(speech, whisper, device) {
   if (whisper) {
-    const model =
-      process.env.ECHAN_ENGLISH_DRAMA ||
-      path.join(os.homedir(), 'Models', 'drama-3', 'Drama-35B-A3B-v3-Q4_K.gguf');
+    const model = dramaPath();
     return [
       speech,
       'worker',

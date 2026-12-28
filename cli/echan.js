@@ -30,6 +30,7 @@ import {
 import { loadJson } from '../src/shared/store.js';
 import { mergeUserCues, motionSet } from '../src/shared/motions.js';
 import {
+  loadFlags,
   migrateLegacyConfigSafely,
   setFlag,
   updateConfig,
@@ -84,6 +85,9 @@ Voice and avatar (single config.json in the data folder; on also records this cl
 copied out of it, such as the kyoten plugin)
   voice on                        Turn voice on and start the engine
   voice off                       Turn voice off, stop speaking, and stop the engine
+  voice language [ja|en|zh]       Select a voice language (en/zh ask before downloading; --yes approves)
+  voice setup en|zh|en-whisper [--yes]
+                                  Prepare optional speech without changing the selected language
   voice install [--version <v>] [--no-modify-path]
                                   Install speech.cpp with its official installer script (latest,
                                   or <v>); the installer checks SHA-256 and adds it to PATH unless
@@ -143,7 +147,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  *   importViewer?: typeof importViewer, importModel?: typeof importModel, request?: typeof request, socketPath?: string,
  *   readStdin?: () => Promise<string>, writeFile?: (file: string, data: Buffer) => void,
  *   spawn?: typeof nodeSpawn, lockOptions?: { lockTimeoutMs?: number, staleMs?: number },
- *   daemonStartMs?: number, installSpeech?: typeof installSpeech
+ *   daemonStartMs?: number, installSpeech?: typeof installSpeech,
+ *   prepare?: typeof import('./voice-setup.js').prepareVoice,
+ *   activate?: typeof import('../src/voice/voice.js').activatePrepared,
+ *   setupUI?: import('./voice-setup.js').Options
  * }} Deps
  */
 
@@ -428,31 +435,85 @@ async function migrateVoiceSettings(deps) {
   );
 }
 
+/** Config writes are atomic replacements. Even an explicit off when already
+ * off must supersede a pending activation. @param {string} file */
+function voiceRevision(file) {
+  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && [stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs].join(':');
+}
+
+/** @param {Deps} deps @param {import('./voice-setup.js').Target} target @param {boolean} [yes] */
+async function prepare(deps, target, yes = false) {
+  const setup = deps.prepare ?? (await import('./voice-setup.js')).prepareVoice;
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  const signal = deps.setupUI?.signal ?? controller.signal;
+  process.once('SIGINT', interrupt);
+  try {
+    await setup(target, { yes, ask: deps.ask, report: deps.out, ...deps.setupUI, signal });
+    signal.throwIfAborted();
+  } finally {
+    process.off('SIGINT', interrupt);
+  }
+}
+
 /** @param {string[]} args @param {Deps} deps */
 async function runVoice(args, deps) {
   const [sub] = args;
   if (sub === undefined) throw new UsageError('voice takes on, off, or an engine command');
   if (sub === 'install') return runVoiceInstall(args.slice(1), deps);
-  if (sub === 'language') {
+  const yes = args.length === 3 && args[2] === '--yes';
+  if (sub === 'setup') {
+    const target = args[1];
+    if (
+      (args.length !== 2 && !yes) ||
+      (target !== 'en' && target !== 'zh' && target !== 'en-whisper')
+    )
+      throw new UsageError('voice setup en|zh|en-whisper [--yes]');
+    await prepare(deps, target, yes);
+    deps.out('Voice ready: ' + target);
+    return 0;
+  }
+  const legacyEnglish = sub === 'english' && args[1] === 'on' && args.length === 2;
+  if (sub === 'language' || legacyEnglish) {
     const file = settingsFileOf(deps);
     if (args.length === 1) {
       await migrateVoiceSettings(deps);
       deps.out('Voice language: ' + loadConfig(file).language);
       return 0;
     }
-    const language = args[1];
-    if (args.length !== 2 || !Object.hasOwn(VOICE_LANGUAGES, language))
+    const language = legacyEnglish ? 'en' : args[1];
+    if (
+      (args.length !== 2 && !(yes && language !== 'ja')) ||
+      !Object.hasOwn(VOICE_LANGUAGES, language)
+    )
       throw new UsageError('voice language [ja|en|zh]');
     await migrateVoiceSettings(deps);
+    /** @type {import('../src/voice/config.js').VoiceLanguage | undefined} */
+    let previous;
+    if (
+      (language === 'en' || language === 'zh') &&
+      (legacyEnglish || yes || loadFlags(file).voice)
+    ) {
+      previous = loadConfig(file).language;
+      await prepare(deps, language, yes);
+      if (loadConfig(file).language !== previous)
+        throw Error('Voice language changed during setup. Select it again.');
+      const stopped = await interruptVoice(deps);
+      if (stopped !== 0) return stopped;
+      deps.setupUI?.signal?.throwIfAborted();
+    }
     updateTtsConfig(
       file,
       (tts) => {
+        if (previous && loadConfig(file).language !== previous)
+          throw Error('Voice language changed during setup. Select it again.');
         delete tts.english;
         return { ...tts, language };
       },
       deps.lockOptions
     );
-    const stopped = await interruptVoice(deps);
+    const stopped = previous ? 0 : await interruptVoice(deps);
     if (stopped !== 0) return stopped;
     deps.out('Voice language: ' + language);
     return 0;
@@ -467,7 +528,6 @@ async function runVoice(args, deps) {
   }
   if (sub === 'stop') return interruptVoice(deps);
   if (sub === 'english' && args.length === 2) {
-    // Setup can take minutes. Another client may switch languages while it runs.
     const code = await voiceCli(args, deps);
     return code === 0 ? interruptVoice(deps) : code;
   }
@@ -477,10 +537,40 @@ async function runVoice(args, deps) {
     const engine = await voiceCli(['off'], deps);
     return stopped === 0 ? engine : stopped;
   }
-  setFlag(settingsFileOf(deps), 'voice', true, deps.lockOptions);
+  await migrateVoiceSettings(deps);
+  const file = settingsFileOf(deps);
+  const revision = voiceRevision(file);
+  const language = loadConfig(file).language;
+  if (language !== 'ja') {
+    const check = () => {
+      if (voiceRevision(file) !== revision)
+        throw Error('Voice settings changed. Try voice on again.');
+    };
+    await prepare(deps, language);
+    check();
+    const activate = deps.activate ?? (await import('../src/voice/voice.js')).activatePrepared;
+    const started = await activate(
+      args.slice(1),
+      check,
+      () => {
+        updateConfig(
+          file,
+          (current) => {
+            if (args.length === 1) check();
+            if (loadConfig(file).language !== language)
+              throw Error('Voice language changed during setup. Try voice on again.');
+            return { ...current, voice: true };
+          },
+          deps.lockOptions
+        );
+      },
+      deps.setupUI?.signal
+    );
+    if (started !== 0) return started;
+  } else setFlag(file, 'voice', true, deps.lockOptions);
   record(deps);
   deps.out('voice on');
-  return voiceCli(args, deps);
+  return language === 'ja' ? voiceCli(args, deps) : 0;
 }
 
 /**
@@ -900,6 +990,23 @@ async function runSay(args, deps) {
     }
   }
   if (values.wait) body.wait = true;
+  const file = settingsFileOf(deps);
+  if (
+    /^\s*\[(?:whispers?|囁き)\]/.test(body.text) &&
+    loadFlags(file).voice &&
+    loadFlags(file).control
+  ) {
+    const config = loadConfig(file);
+    if (config.language === 'en') {
+      const line = (await import('../src/voice/say.js')).sayLine(body.text, config);
+      if (line.ok && line.tag === '[囁き]') {
+        const revision = voiceRevision(file);
+        await prepare(deps, 'en-whisper');
+        if (voiceRevision(file) !== revision)
+          throw Error('Voice settings changed. Whisper cancelled.');
+      }
+    }
+  }
   return sendSpeech(deps, body, '/v1/say');
 }
 
@@ -1223,10 +1330,50 @@ if (invoked === fileURLToPath(import.meta.url)) {
       rl.close();
     }
   };
+  const menu = process.send && process.argv[2] === 'voice';
+  const controller = new AbortController();
+  /** @type {((ok:boolean)=>void)|undefined} */
+  let pending;
+  if (menu) {
+    const cancel = () => {
+      controller.abort();
+      pending?.(false);
+    };
+    process.on('disconnect', cancel);
+    process.on('message', (msg) => {
+      if (msg === 'cancel') cancel();
+      else if (msg === 'continue') pending?.(true);
+    });
+  }
+  /** @param {object} msg @returns {Promise<boolean>} */
+  const askMenu = (msg) =>
+    new Promise((resolve) => {
+      controller.signal.throwIfAborted();
+      pending = (ok) => {
+        pending = undefined;
+        resolve(ok);
+      };
+      process.send?.(msg);
+    });
   process.exitCode = await main(process.argv.slice(2), {
     out: console.log,
-    err: console.error,
+    err: (message) => {
+      if (menu) process.send?.({ type: 'error', text: message });
+      else console.error(message);
+    },
+    setupUI: {
+      ...(menu && {
+        signal: controller.signal,
+        ask: async (text) => ((await askMenu({ type: 'confirm', text })) ? 'y' : 'n'),
+        report: (text) => process.send?.({ type: 'progress', text }),
+        preview: async (pcm, rate) => {
+          const { wavFile } = await import('../src/voice/voice.js');
+          return askMenu({ type: 'sample', audio: wavFile(pcm, rate).toString('base64') });
+        },
+      }),
+    },
     ...(process.stdin.isTTY && { ask }),
   });
+  if (menu && process.connected) process.disconnect?.();
 }
 /* c8 ignore stop */

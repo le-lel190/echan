@@ -1,0 +1,271 @@
+// Loaded only by explicit voice commands, never by the daemon or a hook.
+import path from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { dataDir, settingsPath } from '../src/shared/paths.js';
+import { loadConfig } from '../src/voice/config.js';
+import { dramaPath, englishTake, kittenPaths, stopEnglish } from '../src/voice/english.js';
+import { managedServer, voxCommand } from '../src/voice/vox.js';
+import { builds, installAsset, run, weights } from './voice-assets.js';
+
+/** @typedef {'en'|'zh'|'en-whisper'} Target */
+/** @typedef {import('./voice-assets.js').Progress} Progress */
+/** @typedef {{
+ * yes?:boolean, ask?:(message:string)=>Promise<string>, report?:(message:string)=>void, signal?:AbortSignal,
+ * preview?:(pcm:Buffer,rate:number)=>Promise<boolean>, probe?:typeof probe
+ * }} Options */
+
+/** @param {string} command */
+function executable(command) {
+  if (path.isAbsolute(command) || command.includes(path.sep))
+    return existsSync(command) ? command : undefined;
+  const exe =
+    process.platform === 'win32' && !command.endsWith('.exe') ? command + '.exe' : command;
+  return (process.env.PATH ?? '')
+    .split(path.delimiter)
+    .filter((p) => path.isAbsolute(p))
+    .map((p) => path.join(p, exe))
+    .find((f) => existsSync(f));
+}
+
+/** @param {string} cache @param {string} repo @param {string[]} files */
+function snapshot(cache, repo, files) {
+  const base = path.join(cache, 'models--' + repo);
+  const rev = readFile(path.join(base, 'refs', 'main')).trim();
+  if (!/^[0-9a-f]{40}$/.test(rev)) return [];
+  return files.map((f) => path.join(base, 'snapshots', rev, f));
+}
+/** @param {string} file */
+function readFile(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+const build = builds[process.platform + '-' + process.arch];
+/** @param {Progress} ui */
+async function installKitten(ui) {
+  const dir = path.join(dataDir(), 'kitten');
+  const uv = path.join(
+    dataDir(),
+    'voice-tools',
+    'uv-0.11.6',
+    process.platform === 'win32' ? 'uv.exe' : 'uv'
+  );
+  if (!build) throw Error('Install Kitten manually on this platform. See docs/voice.md.');
+  if (!existsSync(uv)) await installAsset(build.uv, uv, ui, true);
+  await mkdir(dir, { recursive: true });
+  const tmp = await mkdtemp(path.join(dir, '.setup-'));
+  try {
+    const venv = path.join(tmp, 'venv');
+    const py = path.join(venv, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+    const env = {
+      UV_NO_CONFIG: '1',
+      UV_CACHE_DIR: path.join(path.dirname(uv), 'cache'),
+      UV_PYTHON_INSTALL_DIR: path.join(dir, 'python'),
+      TEMP: tmp,
+      TMP: tmp,
+      TMPDIR: tmp,
+    };
+    await run(
+      uv,
+      ['venv', '--relocatable', '--python', '3.12', venv],
+      ui,
+      'Creating a private Python 3.12 environment',
+      env
+    );
+    const pip = ['pip', 'install', '--python', py, '--only-binary', ':all:'];
+    const index =
+      process.platform === 'darwin'
+        ? []
+        : [
+            '--index-url',
+            'https://download.pytorch.org/whl/' + (executable('nvidia-smi') ? 'cu130' : 'cpu'),
+          ];
+    await run(
+      uv,
+      [...pip, ...index, 'torch==2.11.0', 'torchaudio==2.11.0'],
+      ui,
+      'Installing PyTorch and torchaudio',
+      env
+    );
+    await run(
+      uv,
+      [...pip, 'kittenml==0.9.9', 'transformers==5.27.1', 'torch==2.11.0', 'torchaudio==2.11.0'],
+      ui,
+      'Installing KittenTTS 2',
+      env
+    );
+    ui.signal.throwIfAborted();
+    await rename(venv, path.join(dir, 'venv'));
+  } finally {
+    await rm(tmp, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+/** @param {Target} target */
+export function voicePlan(target) {
+  /** @type {string[]} */
+  const files = [];
+  /** @type {{detail:string,install:(ui:Progress)=>Promise<void>}[]} */
+  const steps = [];
+  if (target === 'en') {
+    const { python, cache } = kittenPaths();
+    const interpreter = executable(python);
+    if (!interpreter) {
+      if (process.env.ECHAN_KITTEN_PYTHON)
+        throw Error('Check ECHAN_KITTEN_PYTHON. The selected Python was not found.');
+      steps.push({
+        detail: 'Private Python 3.12, uv, PyTorch and KittenML (up to several GB)',
+        install: installKitten,
+      });
+    }
+    files.push(interpreter ?? python);
+    const cached = [
+      ...snapshot(cache, 'KittenML--kitten-tts-2', [
+        'config.json',
+        'lm/model-ternary.safetensors',
+        'lm/tokenizer.json',
+        'speaker/model.safetensors',
+      ]),
+      ...snapshot(cache, 'ResembleAI--chatterbox-turbo', ['s3gen_meanflow.safetensors']),
+    ];
+    if (cached.length !== 5 || !cached.every((file) => existsSync(file))) {
+      steps.push({
+        detail: 'KittenTTS 2 and vocoder from Hugging Face (about 2.1 GB)',
+        install: (ui) =>
+          run(
+            python,
+            ['-I', path.join(import.meta.dirname, '../src/voice/kitten.py'), cache, '--prepare'],
+            ui,
+            'Downloading English weights and vocoder'
+          ),
+      });
+    }
+    files.push(...cached);
+  } else {
+    const whisper = target === 'en-whisper';
+    const [server, , model, , projector] = voxCommand();
+    if (!whisper) {
+      const bin = executable(server);
+      if (bin) files.push(bin);
+      else {
+        if (process.env.ECHAN_VOX_SERVER)
+          throw Error('Check ECHAN_VOX_SERVER. The selected llama-server was not found.');
+        if (!build) throw Error('Install llama-server with VoxCPM2 support. See docs/voice.md.');
+        steps.push({
+          detail: 'llama.cpp b13494 from GitHub (up to 32 MB)',
+          install: (ui) => installAsset(build.vox, managedServer(), ui, true),
+        });
+      }
+    }
+    const paths = whisper ? [dramaPath()] : [model, projector];
+    for (const [index, file] of paths.entries()) {
+      const asset = weights[whisper ? 2 : index];
+      files.push(file);
+      if (!existsSync(file)) {
+        steps.push({
+          detail:
+            path.basename(asset.url) +
+            ' from Hugging Face (' +
+            (asset.bytes / 1e9).toFixed(2) +
+            ' GB)',
+          install: (ui) => installAsset(asset, file, ui),
+        });
+      }
+    }
+  }
+  const signature = JSON.stringify(
+    files.map((f) => {
+      const st = statSync(f, { throwIfNoEntry: false });
+      return [f, st?.size, st?.mtimeMs];
+    })
+  );
+  return { steps, signature };
+}
+
+/** Synthesize a fixed offline line. No session text, saved voice switch, or speaker output.
+ * @param {Target} target @param {Progress} ui */
+async function probe(target, ui) {
+  const zh = target === 'zh';
+  const whisper = target === 'en-whisper';
+  const { speech, device } = loadConfig(settingsPath());
+  try {
+    const sample = await englishTake(
+      { language: zh ? 'zh' : 'en', speech, device, synthTimeoutMs: 180000 },
+      zh ? '你好，我來啦！' : whisper ? 'Good night.' : 'Hi! Nice to meet you.',
+      whisper,
+      undefined,
+      () => !ui.signal.aborted
+    );
+    if (
+      sample.pcm.length < sample.rate * 0.4 ||
+      !sample.pcm.some((b, i) => i % 2 === 1 && b > 1 && b < 254)
+    )
+      throw Error('No usable audio from the voice.');
+    return sample;
+  } finally {
+    stopEnglish();
+  }
+}
+
+/** @param {Target|'ja'} target @param {Options} options */
+export async function prepareVoice(target, options) {
+  if (target === 'ja') return;
+  const ui = {
+    report: options.report ?? (() => {}),
+    signal: options.signal ?? new AbortController().signal,
+  };
+  const root = path.join(dataDir(), 'voice-tools');
+  const stamp = path.join(root, target + '.ready');
+  const plan = voicePlan(target);
+  if (!plan.steps.length && readFile(stamp) === plan.signature) return;
+  const title = {
+    en: 'English · KittenTTS 2',
+    zh: 'Mandarin · VoxCPM2',
+    'en-whisper': 'English whisper · Drama 3',
+  }[target];
+  if (plan.steps.length && !options.yes) {
+    const prompt =
+      title + '\n' + plan.steps.map((s) => s.detail).join('\n') + '\nDownload and set up? [y/N] ';
+    if (!options.ask)
+      throw Error(
+        prompt + '\nFix: run echan voice setup ' + target + ' --yes to approve the download.'
+      );
+    if (!/^y(es)?$/i.test((await options.ask(prompt)).trim()))
+      throw Error('Voice setup cancelled.');
+  }
+  ui.signal.throwIfAborted();
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const lock = path.join(root, 'setup.lock');
+  try {
+    await mkdir(lock);
+  } catch {
+    throw Error('Voice setup is busy. If no setup is running, remove ' + lock + ' and retry.');
+  }
+  try {
+    // Another installer can finish while the consent window is open.
+    const current = voicePlan(target);
+    if (!current.steps.length && readFile(stamp) === current.signature) return;
+    for (const step of current.steps) {
+      if (!plan.steps.some((approved) => approved.detail === step.detail))
+        throw Error('Setup requirements changed. Try again.');
+      ui.signal.throwIfAborted();
+      await step.install(ui);
+    }
+    ui.signal.throwIfAborted();
+    const installed = voicePlan(target);
+    if (installed.steps.length) throw Error('Voice files are incomplete. See docs/voice.md.');
+    ui.report('Testing ' + title + ' locally…');
+    const { pcm, rate } = await (options.probe ?? probe)(target, ui);
+    ui.signal.throwIfAborted();
+    if (options.preview && !(await options.preview(pcm, rate)))
+      throw Error('Voice setup cancelled.');
+    ui.signal.throwIfAborted();
+    await writeFile(stamp, installed.signature, { mode: 0o600 });
+  } finally {
+    await rm(lock, { recursive: true, force: true });
+  }
+}

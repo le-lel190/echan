@@ -1504,8 +1504,45 @@ function ensureWav(inputPath, sampleRate = 44100) {
   };
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
+/**
+ * Keep ownership of newly spawned services until the language and voice flag
+ * are committed. Never stop a pre-existing Japanese engine on cancellation.
+ * @param {string[]} args @param {()=>void} check @param {()=>void} commit
+ * @param {AbortSignal} [signal]
+ * @param {(argv:string[], own:(child:SpawnedChild)=>void)=>Promise<number>} [start]
+ * @param {string} [stateDir]
+ */
+export function activatePrepared(args, check, commit, signal, start = main, stateDir = STATE_DIR) {
+  return withEngineLock(stateDir, async () => {
+    const children = new Set(/** @type {SpawnedChild[]} */ ([]));
+    const cancel = () => {
+      for (const child of children) child.kill?.('SIGKILL');
+      children.clear();
+    };
+    signal?.throwIfAborted();
+    check();
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const code = await start(['on', ...args], (child) => {
+        children.add(child);
+        child.once?.('exit', () => children.delete(child));
+        signal?.throwIfAborted();
+      });
+      signal?.throwIfAborted();
+      if (code === 0) {
+        commit();
+        children.clear();
+      }
+      return code;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      cancel();
+    }
+  });
+}
+
+/** @param {string[]} [argv] @param {(child:SpawnedChild)=>void} [own] */
+async function main(argv = process.argv.slice(2), own) {
   let [command, ...rest] = argv;
   if (command && (command === '--model' || command.startsWith('--model='))) {
     command = 'model';
@@ -1604,14 +1641,23 @@ async function main() {
     ) {
       ({ config, reloaded } = await changeModel(config, opts, configFile, 'on'));
     }
+    const services = engineDeps(config);
+    if (own) {
+      const spawn = services.spawn;
+      services.spawn = (cmd, args, opts) => {
+        const child = spawn(cmd, args, opts);
+        own(child);
+        return child;
+      };
+    }
     if (!reloaded) {
-      const started = await startEngine(config, engineDeps(config));
+      const started = await startEngine(config, services);
       console.log(started.message);
       if (!started.ok) failed = true;
     }
     if (config.style?.tagger === 'local' && loadRawConfig(configFile).control !== true) {
       const started = await startLocalTagger(config, {
-        ...engineDeps(config),
+        ...services,
         up: () => serverUp(config.tagger.local.url),
       });
       console.log(started.message);
@@ -1653,7 +1699,7 @@ async function main() {
       const { python, cache } = kittenPaths();
       if ((path.isAbsolute(python) && !fs.existsSync(python)) || !fs.existsSync(cache)) {
         lines.push(
-          "Setup needed: check Kitten Python and cache with 'voice english'. See docs/voice.md."
+          "Setup needed: run 'echan voice setup en' or check Kitten Python and cache with 'voice english'. See docs/voice.md."
         );
       }
     } else if (config.language === 'zh') {
@@ -1663,7 +1709,9 @@ async function main() {
         !fs.existsSync(model) ||
         !fs.existsSync(projector)
       ) {
-        lines.push('Setup needed: check ECHAN_VOX_SERVER and ECHAN_VOX_DIR. See docs/voice.md.');
+        lines.push(
+          "Setup needed: run 'echan voice setup zh' or check ECHAN_VOX_SERVER and ECHAN_VOX_DIR. See docs/voice.md."
+        );
       }
     }
     console.log(lines.join('\n'));
