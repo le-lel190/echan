@@ -61,6 +61,7 @@ export function showVoiceSetup(child, hidden) {
         else view.show();
       })
       .catch(() => {
+        if (closed || view.isDestroyed()) return;
         view.destroy();
         if (!hidden) dialog.showErrorBox('Voice setup', 'Could not open voice setup.');
       });

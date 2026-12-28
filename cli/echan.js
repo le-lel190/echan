@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -31,6 +32,7 @@ import { loadJson } from '../src/shared/store.js';
 import { mergeUserCues, motionSet } from '../src/shared/motions.js';
 import {
   loadFlags,
+  loadRawConfig,
   migrateLegacyConfigSafely,
   setFlag,
   updateConfig,
@@ -435,11 +437,33 @@ async function migrateVoiceSettings(deps) {
   );
 }
 
-/** Config writes are atomic replacements. Even an explicit off when already
- * off must supersede a pending activation. @param {string} file */
+/** Include hand edits to the active route, but ignore unrelated settings
+ * such as captions, progress and the summary editor. @param {string} file */
 function voiceRevision(file) {
-  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
-  return stat && [stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs].join(':');
+  const { voice, control, tts = {} } = loadRawConfig(file);
+  return JSON.stringify([
+    loadJson(file + '.voice-revision', null),
+    voice,
+    control,
+    tts?.language,
+    tts?.english,
+    tts?.engine,
+    tts?.model,
+    tts?.device,
+    tts?.speech,
+    tts?.voice,
+    tts?.voiceFile,
+  ]);
+}
+
+/** @param {string} file */
+function playbackGeneration(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return null;
+    throw error;
+  }
 }
 
 /** @param {Deps} deps @param {import('./voice-setup.js').Target} target @param {boolean} [yes]
@@ -1009,9 +1033,9 @@ async function runSay(args, deps) {
         const voiceDir =
           (deps.env ?? process.env).ECHAN_VOICE_DIR || path.join(deps.root ?? ROOT, 'src', 'voice');
         const generation = path.join(voiceDir, 'state', 'generation');
-        const playback = voiceRevision(generation);
+        const playback = playbackGeneration(generation);
         await prepare(deps, 'en-whisper');
-        if (voiceRevision(file) !== revision || voiceRevision(generation) !== playback)
+        if (voiceRevision(file) !== revision || playbackGeneration(generation) !== playback)
           throw Error('Playback stopped or voice settings changed. Whisper cancelled.');
       }
     }
@@ -1062,7 +1086,7 @@ async function runOff(args, deps) {
     updateConfig(
       settingsFileOf(deps),
       (cur) => ({ ...cur, avatar: false, voice: false, control: false }),
-      deps.lockOptions
+      { ...deps.lockOptions, voiceIntent: true }
     );
     return 0;
   });
@@ -1343,11 +1367,18 @@ if (invoked === fileURLToPath(import.meta.url)) {
   const controller = new AbortController();
   /** @type {((ok:boolean)=>void)|undefined} */
   let pending;
+  const cancel = () => {
+    controller.abort();
+    pending?.(false);
+  };
+  /** @param {object} message */
+  const sendMenu = (message) => {
+    if (!process.connected || !process.send) return cancel();
+    process.send(message, (error) => {
+      if (error) cancel();
+    });
+  };
   if (menu) {
-    const cancel = () => {
-      controller.abort();
-      pending?.(false);
-    };
     process.on('disconnect', cancel);
     process.on('message', (msg) => {
       if (msg === 'cancel') cancel();
@@ -1362,19 +1393,19 @@ if (invoked === fileURLToPath(import.meta.url)) {
         pending = undefined;
         resolve(ok);
       };
-      process.send?.(msg);
+      sendMenu(msg);
     });
   process.exitCode = await main(process.argv.slice(2), {
     out: console.log,
     err: (message) => {
-      if (menu) process.send?.({ type: 'error', text: message });
+      if (menu) sendMenu({ type: 'error', text: message });
       else console.error(message);
     },
     setupUI: {
       ...(menu && {
         signal: controller.signal,
         ask: async (text) => ((await askMenu({ type: 'confirm', text })) ? 'y' : 'n'),
-        report: (text) => process.send?.({ type: 'progress', text }),
+        report: (text) => sendMenu({ type: 'progress', text }),
         preview: async (pcm, rate) => {
           const { wavFile } = await import('../src/voice/voice.js');
           return askMenu({ type: 'sample', audio: wavFile(pcm, rate).toString('base64') });

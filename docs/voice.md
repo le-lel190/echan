@@ -74,6 +74,8 @@ Japanese does not run this setup.
 2. Follow the setup window or terminal. The first check synthesizes a short, fixed line
    locally. On first use, the menu offers **Play sample** and **Use voice**.
    Cancel or close to keep your current selection. Completed downloads can be reused.
+   You can toggle **Speech bubble** and **Progress notes** during setup. A newer
+   voice selection or an explicit **Voice** off takes priority.
 3. Use the same menu or CLI to switch back. Normal speech, hooks and warm-up never
    install these dependencies. If setup fails, check disk space, network connectivity
    and any custom paths below, then retry.
@@ -93,6 +95,11 @@ E-chan checks SHA-256 before unpacking the pinned GitHub releases of uv and
 llama.cpp under the app data folder. English packages come from PyTorch and PyPI,
 and model files from Hugging Face. An existing interpreter, model cache or
 llama-server can be reused. Custom paths and manual installation are described below.
+
+Automatic VoxCPM2 and Drama 3 downloads check for hard link support before
+transferring model data. If the check fails, choose a writable location that
+supports hard links with `ECHAN_VOX_DIR` or `ECHAN_ENGLISH_DRAMA`, or place the
+completed files manually. Setup never overwrites an existing model file.
 
 ### Experimental Mandarin
 

@@ -1,8 +1,8 @@
 // Only the explicit voice setup flow downloads optional runtimes and weights.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { link, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { createWriteStream, lstatSync } from 'node:fs';
+import { link, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { tarBinary } from './assets.js';
@@ -103,10 +103,26 @@ export function run(bin, args, ui, label, env = {}) {
         ...env,
       },
     });
-    const fail = () =>
-      reject(new Error(label + ' failed. Check disk space, network and docs/voice.md.'));
-    child.once('error', fail);
-    child.once('close', (code) => (code === 0 ? resolve(undefined) : fail()));
+    // spawn's AbortError precedes close. Staging cleanup must wait until the
+    // tool has actually stopped using files (in particular on Windows).
+    let failed = false;
+    child.on('error', () => {
+      failed = true;
+    });
+    const force = () => child.kill('SIGKILL');
+    const onAbort = () => {
+      const timer = setTimeout(force, 1500);
+      timer.unref();
+      child.once('close', () => clearTimeout(timer));
+    };
+    ui.signal.addEventListener('abort', onAbort, { once: true });
+    child.once('close', (code) => {
+      ui.signal.removeEventListener('abort', onAbort);
+      if (ui.signal.aborted) reject(new Error('Voice setup cancelled.'));
+      else if (failed || code !== 0)
+        reject(new Error(label + ' failed. Check disk space, network and docs/voice.md.'));
+      else resolve(undefined);
+    });
   });
 }
 
@@ -136,13 +152,60 @@ async function transfer(asset, file, ui) {
     throw Error(name + ': incomplete download or SHA-256 mismatch.');
 }
 
+/** @param {string} dest */
+export function requireVacant(dest) {
+  if (lstatSync(dest, { throwIfNoEntry: false }))
+    throw Error(
+      'Voice setup destination already exists: ' +
+        dest +
+        '. Check the existing installation before retrying.'
+    );
+}
+
+/** @param {string} prefix @param {Progress} ui @param {(tmp:string)=>Promise<void>} work */
+export async function withStage(prefix, ui, work) {
+  ui.signal.throwIfAborted();
+  const tmp = await mkdtemp(prefix);
+  const cleanup = () => rm(tmp, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    await work(tmp);
+  } catch (error) {
+    await cleanup().catch(() => ui.report('Could not clean up the temporary folder: ' + tmp));
+    if (ui.signal.aborted) throw Error('Voice setup cancelled.', { cause: error });
+    throw error;
+  }
+  await cleanup();
+}
+
+/** Check the same filesystem before fetching potentially tens of GB.
+ * Keep link() for exclusive publication even if the destination appears mid-transfer.
+ * @param {string} tmp @param {string} dest */
+async function checkLinks(tmp, dest) {
+  const probe = path.join(tmp, 'probe');
+  await writeFile(probe, '', { flag: 'wx', mode: 0o600 });
+  try {
+    await link(probe, path.join(tmp, 'probe-link'));
+  } catch (error) {
+    throw Error(
+      'Cannot create hard links in ' +
+        path.dirname(dest) +
+        '. Choose a writable location supporting hard links before downloading ' +
+        path.basename(dest) +
+        '.',
+      { cause: error }
+    );
+  }
+}
+
 /** Stage on the destination volume. Publishing never replaces an existing file.
  * @param {Asset} asset @param {string} dest @param {Progress} ui @param {boolean} [archive] */
 export async function installAsset(asset, dest, ui, archive = false) {
-  const parent = path.dirname(archive ? path.dirname(dest) : dest);
+  const target = archive ? path.dirname(dest) : dest;
+  requireVacant(target);
+  const parent = path.dirname(target);
   await mkdir(parent, { recursive: true, mode: 0o700 });
-  const tmp = await mkdtemp(path.join(parent, '.voice-'));
-  try {
+  await withStage(path.join(parent, '.voice-'), ui, async (tmp) => {
+    if (!archive) await checkLinks(tmp, dest);
     const file = path.join(tmp, 'download');
     await transfer(asset, file, ui);
     ui.signal.throwIfAborted();
@@ -154,8 +217,7 @@ export async function installAsset(asset, dest, ui, archive = false) {
     const found = files.find((f) => path.basename(f) === path.basename(dest));
     if (!found) throw Error('Missing ' + path.basename(dest) + ' in runtime archive.');
     ui.signal.throwIfAborted();
-    await rename(path.dirname(path.join(folder, found)), path.dirname(dest));
-  } finally {
-    await rm(tmp, { recursive: true, force: true, maxRetries: 3 });
-  }
+    requireVacant(target);
+    await rename(path.dirname(path.join(folder, found)), target);
+  });
 }

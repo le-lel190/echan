@@ -1,4 +1,7 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { fork } from 'node:child_process';
+import { setFlag } from '../src/shared/config.js';
+import { applyModelConfig } from '../src/voice/voice.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -34,6 +37,99 @@ function io(over = {}) {
 const json = (/** @type {string} */ file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('echan voice', () => {
+  it.each(['en', 'zh'])(
+    'keeps a pending %s selection when bubble and progress change',
+    async (language) => {
+      const file = path.join(fresh(), 'config.json');
+      const tts = { language: 'ja', model: 'irodori-tts-v5', voice: 'echan-calm' };
+      writeFileSync(file, JSON.stringify({ voice: true, tts }));
+      const t = io({
+        settingsFile: file,
+        prepare: async () => {
+          setFlag(file, 'bubble', false);
+          setFlag(file, 'progress', true);
+        },
+      });
+      expect(await main(['voice', 'language', language], t.deps)).toBe(0);
+      expect(json(file)).toEqual({
+        voice: true,
+        bubble: false,
+        progress: true,
+        tts: { ...tts, language },
+      });
+    }
+  );
+  it.each([true, false])(
+    'adopts only the activation’s own device save with later off=%s',
+    async (stop) => {
+      const file = path.join(fresh(), 'config.json');
+      writeFileSync(
+        file,
+        JSON.stringify({ voice: false, tts: { language: 'en', model: 'irodori-tts-v5' } })
+      );
+      const t = io({
+        settingsFile: file,
+        prepare: async () => {
+          setFlag(file, 'progress', true);
+        },
+        /** @type {typeof import('../src/voice/voice.js').activatePrepared} */
+        activate: async (_args, guard, commit) => {
+          applyModelConfig('', { device: 'cpu' }, { configFile: file, guard });
+          setFlag(file, 'bubble', false);
+          if (stop) setFlag(file, 'voice', false);
+          commit();
+          return 0;
+        },
+      });
+      expect(await main(['voice', 'on', '--device', 'cpu'], t.deps)).toBe(stop ? 1 : 0);
+      expect(json(file)).toMatchObject({
+        voice: !stop,
+        bubble: false,
+        progress: true,
+        tts: { language: 'en', device: 'cpu' },
+      });
+    }
+  );
+  it('keeps a pending whisper on a display change', async () => {
+    const file = path.join(fresh(), 'config.json');
+    writeFileSync(file, JSON.stringify({ voice: true, control: true, tts: { language: 'en' } }));
+    const t = io({
+      settingsFile: file,
+      prepare: async () => {
+        setFlag(file, 'bubble', false);
+      },
+    });
+    expect(await main(['say', '[whisper] Hi.'], t.deps)).toBe(0);
+    expect(t.request).toHaveBeenCalledWith(expect.objectContaining({ path: '/v1/say' }));
+  });
+  it('exits cleanly when the parent disconnects during consent', async () => {
+    const home = fresh(),
+      file = path.join(home, 'config.json');
+    const original = { voice: true, tts: { language: 'ja' } };
+    writeFileSync(file, JSON.stringify(original));
+    const child = fork(path.resolve('cli/echan.js'), ['voice', 'language', 'en'], {
+      execArgv: [],
+      env: {
+        ...process.env,
+        ECHAN_HOME: home,
+        ECHAN_VOICE_DIR: home,
+        ECHAN_KITTEN_PYTHON: '',
+        ECHAN_KITTEN_CACHE: '',
+      },
+      silent: true,
+      windowsHide: true,
+      timeout: 8000,
+    });
+    const errors = /** @type {string[]} */ ([]);
+    child.stderr?.on('data', (chunk) => errors.push(String(chunk)));
+    const exit = once(child, 'exit');
+    const [message] = await once(child, 'message');
+    child.disconnect();
+    expect(message.type).toBe('confirm');
+    expect((await exit)[0]).toBe(1);
+    expect(errors.join('')).not.toMatch(/ERR_IPC_CHANNEL_CLOSED|Unhandled/);
+    expect(json(file)).toEqual(original);
+  }, 10000);
   it('does not reactivate on top of a newer off during startup with model options', async () => {
     const file = path.join(fresh(), 'config.json');
     const t = io({

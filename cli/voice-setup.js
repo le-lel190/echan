@@ -1,12 +1,12 @@
 // Loaded only by explicit voice commands, never by the daemon or a hook.
 import path from 'node:path';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, rename, rmdir, writeFile } from 'node:fs/promises';
 import { dataDir, settingsPath } from '../src/shared/paths.js';
 import { loadConfig } from '../src/voice/config.js';
 import { dramaPath, englishTake, kittenPaths, stopEnglish } from '../src/voice/english.js';
 import { managedServer, voxCommand } from '../src/voice/vox.js';
-import { builds, installAsset, run, weights } from './voice-assets.js';
+import { builds, installAsset, run, weights, requireVacant, withStage } from './voice-assets.js';
 
 /** @typedef {'en'|'zh'|'en-whisper'} Target */
 /** @typedef {import('./voice-assets.js').Progress} Progress */
@@ -15,17 +15,30 @@ import { builds, installAsset, run, weights } from './voice-assets.js';
  * preview?:(pcm:Buffer,rate:number)=>Promise<boolean>, probe?:typeof probe
  * }} Options */
 
+/** @param {string} file */
+function canRun(file) {
+  try {
+    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+    if (process.platform === 'win32') return !/\.(?:cmd|bat)$/i.test(file);
+    accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {string} command */
 function executable(command) {
-  if (path.isAbsolute(command) || command.includes(path.sep))
-    return existsSync(command) ? command : undefined;
-  const exe =
-    process.platform === 'win32' && !command.endsWith('.exe') ? command + '.exe' : command;
+  if (path.isAbsolute(command) || command.includes(path.sep) || command.includes('/'))
+    return canRun(command) ? command : undefined;
+  const windows = process.platform === 'win32';
+  const exe = windows && !/\.(?:exe|cmd|bat)$/i.test(command) ? command + '.exe' : command;
   return (process.env.PATH ?? '')
     .split(path.delimiter)
+    .map((p) => (windows ? p.replace(/^"(.*)"$/, '$1') : p))
     .filter((p) => path.isAbsolute(p))
     .map((p) => path.join(p, exe))
-    .find((f) => existsSync(f));
+    .find(canRun);
 }
 
 /** @param {string} cache @param {string} repo @param {string[]} files */
@@ -44,21 +57,22 @@ function readFile(file) {
   }
 }
 
-const build = builds[process.platform + '-' + process.arch];
-/** @param {Progress} ui */
-async function installKitten(ui) {
-  const dir = path.join(dataDir(), 'kitten');
-  const uv = path.join(
+function uvPath() {
+  return path.join(
     dataDir(),
     'voice-tools',
     'uv-0.11.6',
     process.platform === 'win32' ? 'uv.exe' : 'uv'
   );
-  if (!build) throw Error('Install Kitten manually on this platform. See docs/voice.md.');
-  if (!existsSync(uv)) await installAsset(build.uv, uv, ui, true);
+}
+/** @param {Progress} ui @param {import('./voice-assets.js').Asset} runtime */
+async function installKitten(ui, runtime) {
+  const dir = path.join(dataDir(), 'kitten');
+  const uv = uvPath();
+  requireVacant(path.join(dir, 'venv'));
+  if (!canRun(uv)) await installAsset(runtime, uv, ui, true);
   await mkdir(dir, { recursive: true });
-  const tmp = await mkdtemp(path.join(dir, '.setup-'));
-  try {
+  await withStage(path.join(dir, '.setup-'), ui, async (tmp) => {
     const venv = path.join(tmp, 'venv');
     const py = path.join(venv, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
     const env = {
@@ -99,14 +113,14 @@ async function installKitten(ui) {
       env
     );
     ui.signal.throwIfAborted();
+    requireVacant(path.join(dir, 'venv'));
     await rename(venv, path.join(dir, 'venv'));
-  } finally {
-    await rm(tmp, { recursive: true, force: true, maxRetries: 3 });
-  }
+  });
 }
 
 /** @param {Target} target */
 export function voicePlan(target) {
+  const build = builds[process.platform + '-' + process.arch];
   /** @type {string[]} */
   const files = [];
   /** @type {{detail:string,install:(ui:Progress)=>Promise<void>}[]} */
@@ -117,9 +131,12 @@ export function voicePlan(target) {
     if (!interpreter) {
       if (process.env.ECHAN_KITTEN_PYTHON)
         throw Error('Check ECHAN_KITTEN_PYTHON. The selected Python was not found.');
+      if (!build) throw Error('Install Kitten manually on this platform. See docs/voice.md.');
+      requireVacant(path.join(dataDir(), 'kitten', 'venv'));
+      if (!canRun(uvPath())) requireVacant(path.dirname(uvPath()));
       steps.push({
         detail: 'Private Python 3.12, uv, PyTorch and KittenML (up to several GB)',
-        install: installKitten,
+        install: (ui) => installKitten(ui, build.uv),
       });
     }
     files.push(interpreter ?? python);
@@ -155,6 +172,7 @@ export function voicePlan(target) {
         if (process.env.ECHAN_VOX_SERVER)
           throw Error('Check ECHAN_VOX_SERVER. The selected llama-server was not found.');
         if (!build) throw Error('Install llama-server with VoxCPM2 support. See docs/voice.md.');
+        requireVacant(path.dirname(managedServer()));
         steps.push({
           detail: 'llama.cpp b13494 from GitHub (up to 32 MB)',
           install: (ui) => installAsset(build.vox, managedServer(), ui, true),
@@ -246,8 +264,11 @@ export async function prepareVoice(target, options) {
   const lock = path.join(root, 'setup.lock');
   try {
     await mkdir(lock);
-  } catch {
-    throw Error('Voice setup is busy. If no setup is running, remove ' + lock + ' and retry.');
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EEXIST') throw error;
+    throw Error('Voice setup is busy. If no setup is running, remove ' + lock + ' and retry.', {
+      cause: error,
+    });
   }
   try {
     // Another installer can finish while the consent window is open.
@@ -270,6 +291,6 @@ export async function prepareVoice(target, options) {
     ui.signal.throwIfAborted();
     await writeFile(stamp, installed.signature, { mode: 0o600 });
   } finally {
-    await rm(lock, { recursive: true, force: true });
+    await rmdir(lock);
   }
 }

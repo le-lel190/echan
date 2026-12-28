@@ -1,7 +1,61 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
+import { wavFile } from '../src/voice/voice.js';
 import { expect, test } from '@playwright/test';
 import { launch, menuVoiceEnv } from './helpers.js';
+
+test('the setup window relays consent and preview acceptance and displays worker failures', async () => {
+  const { app } = await launch(menuVoiceEnv());
+  try {
+    const moduleURL = path.resolve('src/main/voice-setup-window.js');
+    const window = app.waitForEvent('window', { timeout: 10000 });
+    await app.evaluate((_e, url) => {
+      const { showVoiceSetup } = process.getBuiltinModule('node:module').createRequire(url)(url);
+      const { EventEmitter } = process.getBuiltinModule('node:events');
+      const host = /** @type {any} */ (globalThis);
+      host.replies = [];
+      const child = (host.setupChild = Object.assign(new EventEmitter(), {
+        connected: true,
+        send: (/** @type {string} */ action) => host.replies.push(action),
+      }));
+      showVoiceSetup(child, true);
+      child.emit('message', { type: 'confirm', text: 'English · KittenTTS 2' });
+    }, moduleURL);
+    const view = await window;
+    const replies = () => app.evaluate(() => /** @type {any} */ (globalThis).replies);
+    const send = (/** @type {object} */ message) =>
+      app.evaluate(
+        (_e, m) => /** @type {any} */ (globalThis).setupChild.emit('message', m),
+        message
+      );
+    await view.getByRole('button', { name: 'Download & set up' }).click({ timeout: 5000 });
+    await expect.poll(replies).toEqual(['continue']);
+    await send({ type: 'progress', text: 'KittenTTS 2 · 47%' });
+    await expect(view.locator('progress')).toHaveAttribute('value', '47');
+    const audio = wavFile(Buffer.alloc(48000), 24000).toString('base64');
+    await send({ type: 'sample', audio });
+    await app.evaluate(({ BrowserWindow }) => {
+      const dialog = BrowserWindow.getAllWindows().find((w) =>
+        w.webContents.getURL().endsWith('/voice-setup.html')
+      );
+      if (!dialog) throw Error('Missing setup dialog');
+      dialog.webContents.once('media-started-playing', () => {
+        /** @type {any} */ (globalThis).played = true;
+      });
+    });
+    await view.getByRole('button', { name: 'Play sample' }).click();
+    await expect.poll(() => app.evaluate(() => /** @type {any} */ (globalThis).played)).toBe(true);
+    await view.getByRole('button', { name: 'Use voice' }).click();
+    await expect.poll(replies).toEqual(['continue', 'continue']);
+    await send({ type: 'error', text: 'Voice settings changed.' });
+    await expect(view.locator('#detail')).toHaveText('Voice settings changed.');
+    await expect(view.locator('#next')).toBeHidden();
+    await view.getByRole('button', { name: 'Close' }).click();
+    await expect.poll(() => view.isClosed()).toBe(true);
+  } finally {
+    await app.close();
+  }
+});
 
 test('first voice selection shows size and cancels without touching Japanese or downloading', async () => {
   const env = menuVoiceEnv(test.info().outputPath('home'));

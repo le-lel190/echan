@@ -1,8 +1,17 @@
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import path from 'node:path';
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  readdirSync,
+  existsSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { link, mkdir, rm } from 'node:fs/promises';
 import { tarBinary } from '../cli/assets.js';
 import { fresh } from './support.js';
 import { prepareVoice, voicePlan } from '../cli/voice-setup.js';
@@ -12,6 +21,9 @@ import * as voices from '../src/voice/english.js';
 import { managedServer } from '../src/voice/vox.js';
 import { activatePrepared } from '../src/voice/voice.js';
 import os from 'node:os';
+
+vi.mock('node:fs/promises', { spy: true });
+vi.mock('node:child_process', { spy: true });
 
 let dir = '';
 const ui = () => ({ signal: new AbortController().signal, report: vi.fn() });
@@ -77,6 +89,97 @@ const asset = {
   hash: createHash('sha256').update('vox').digest('hex'),
   bytes: 3,
 };
+test('a filesystem without hard links is rejected before requesting any bytes', async () => {
+  vi.mocked(link).mockRejectedValueOnce(Object.assign(Error('unsupported'), { code: 'ENOTSUP' }));
+  vi.mocked(fetch).mockResolvedValue(new Response('vox'));
+  await expect(installAsset(asset, path.join(dir, 'model'), ui())).rejects.toThrow(/hard link/i);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(readdirSync(dir)).toEqual([]);
+});
+test('does not replace a file created by another process during download', async () => {
+  const file = path.join(dir, 'model');
+  vi.mocked(fetch).mockImplementation(async () => {
+    put(file, 'new owner');
+    return new Response('vox');
+  });
+  await expect(installAsset(asset, file, ui())).rejects.toThrow();
+  expect(readFileSync(file, 'utf8')).toBe('new owner');
+});
+test('rejects conflicting runtime destinations before transfer', async () => {
+  put(path.join(dir, 'bin', 'other'));
+  await expect(installAsset(asset, path.join(dir, 'bin', 'tool'), ui(), true)).rejects.toThrow(
+    /already exists/
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  expect(readdirSync(path.join(dir, 'bin'))).toEqual(['other']);
+});
+test('does not start runtime setup over an incomplete virtual environment', async () => {
+  put(path.join(dir, 'kitten', 'venv', 'keep'));
+  const ask = vi.fn();
+  await expect(prepareVoice('en', { ask })).rejects.toThrow(/venv/);
+  expect(ask).not.toHaveBeenCalled();
+});
+test('reports missing permissions rather than suggesting removal of the setup lock', async () => {
+  vi.mocked(mkdir)
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(Object.assign(Error('permission denied'), { code: 'EACCES' }));
+  await expect(prepareVoice('zh', { yes: true })).rejects.toThrow('permission denied');
+});
+test('a configured directory cannot be used as a worker', () => {
+  vi.stubEnv('ECHAN_VOX_SERVER', dir);
+  vi.stubEnv('ECHAN_KITTEN_PYTHON', dir);
+  expect(() => voicePlan('zh')).toThrow('ECHAN_VOX_SERVER');
+  expect(() => voicePlan('en')).toThrow('ECHAN_KITTEN_PYTHON');
+});
+test('unsupported runtime builds fail before prompting', async () => {
+  const platform = process.platform + '-' + process.arch;
+  const saved = assets.builds[platform];
+  const ask = vi.fn();
+  try {
+    delete assets.builds[platform];
+    await expect(prepareVoice('en', { ask })).rejects.toThrow('Install Kitten manually');
+    expect(ask).not.toHaveBeenCalled();
+  } finally {
+    assets.builds[platform] = saved;
+  }
+});
+test('checks a worker in PATH using platform-specific executable rules', () => {
+  const win = process.platform === 'win32';
+  const exe = win ? 'Vox.EXE' : 'vox';
+  const file = path.join(dir, exe);
+  put(file);
+  vi.stubEnv('PATH', win ? '"' + dir + '"' : dir);
+  vi.stubEnv('ECHAN_VOX_SERVER', exe);
+  if (!win) {
+    chmodSync(file, 0o600);
+    expect(() => voicePlan('zh')).toThrow('ECHAN_VOX_SERVER');
+    chmodSync(file, 0o700);
+  }
+  expect(voicePlan('zh').steps).toHaveLength(2);
+});
+test('a cancelled child must close before setup can reject or clean up', async () => {
+  const child = Object.assign(new EventEmitter(), { pid: 47, kill: vi.fn() });
+  vi.mocked(spawn).mockReturnValueOnce(/** @type {any} */ (child));
+  const abort = new AbortController(),
+    settled = vi.fn();
+  const pending = run('test', [], { signal: abort.signal, report: vi.fn() }, 'setup').catch(
+    (error) => settled(error.message)
+  );
+  abort.abort();
+  child.emit('error', abort.signal.reason);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(settled).not.toHaveBeenCalled();
+  child.emit('close', null, 'SIGTERM');
+  await pending;
+  expect(settled).toHaveBeenCalledWith('Voice setup cancelled.');
+});
+test('a cleanup failure does not hide the original error', async () => {
+  vi.mocked(fetch).mockRejectedValueOnce(Error('network failed'));
+  vi.mocked(rm).mockRejectedValueOnce(Error('cleanup failed'));
+  await expect(installAsset(asset, path.join(dir, 'model'), ui())).rejects.toThrow(
+    'network failed'
+  );
+});
 test('checks hash, reports progress, and never overwrites existing files', async () => {
   const file = path.join(dir, 'voice');
   vi.mocked(fetch).mockImplementation(async () => new Response('vox'));
@@ -251,7 +354,10 @@ test('a managed server is installed only when no server exists; failed checks re
   vi.stubEnv('ECHAN_VOX_SERVER', undefined);
   vi.stubEnv('PATH', '');
   vi.spyOn(os, 'homedir').mockReturnValue(dir);
-  const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => put(file));
+  const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => {
+    put(file);
+    chmodSync(file, 0o700);
+  });
   const take = vi
     .spyOn(voices, 'englishTake')
     .mockResolvedValueOnce({ ...sample, pcm: Buffer.alloc(30000) })
@@ -265,15 +371,19 @@ test('a managed server is installed only when no server exists; failed checks re
   expect(stop).toHaveBeenCalledTimes(2);
 });
 test('private Kitten venv, cache, preview rejection and retry do not download Drama', async () => {
-  const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => put(file));
+  const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => {
+    put(file);
+    chmodSync(file, 0o700);
+  });
   const cmd = vi.spyOn(assets, 'run').mockImplementation(async (bin, args) => {
-    if (args[0] === 'venv')
-      put(
-        path.join(
-          args.at(-1) ?? '',
-          process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'
-        )
+    if (args[0] === 'venv') {
+      const python = path.join(
+        args.at(-1) ?? '',
+        process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'
       );
+      put(python);
+      chmodSync(python, 0o700);
+    }
     if (args.includes('--prepare')) {
       for (const [repo, names] of [
         [
