@@ -177,12 +177,16 @@ export function voicePlan(target) {
       }
     }
   }
-  const signature = JSON.stringify(
+  const { speech, device } = target === 'en-whisper' ? loadConfig(settingsPath()) : {};
+  if (speech) files.push(executable(speech) ?? speech);
+  const signature = JSON.stringify([
+    speech,
+    device,
     files.map((f) => {
       const st = statSync(f, { throwIfNoEntry: false });
       return [f, st?.size, st?.mtimeMs];
-    })
-  );
+    }),
+  ]);
   return { steps, signature };
 }
 

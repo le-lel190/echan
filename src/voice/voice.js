@@ -46,6 +46,7 @@ const STATE_DIR = path.join(DIR, 'state');
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 /** @typedef {import('./config.js').VoiceConfig} VoiceConfig */
+/** @typedef {{check:()=>void,saved:()=>void}} ActivationGuard */
 
 /**
  * @param {VoiceConfig} config
@@ -817,10 +818,19 @@ function readRawConfigMock(configPath, files) {
  * @param {string} configPath
  * @param {(currentTts: Record<string, any>) => Record<string, any>} updater
  * @param {Pick<typeof fs, 'readFileSync' | 'writeFileSync'>} [files]
+ * @param {ActivationGuard} [guard]
  * @returns {Record<string, any>}
  */
-function updateVoiceTts(configPath, updater, files) {
-  if (!files) return updateTtsConfig(configPath, updater);
+function updateVoiceTts(configPath, updater, files, guard) {
+  if (!files)
+    return updateTtsConfig(
+      configPath,
+      (current) => {
+        guard?.check();
+        return updater(current);
+      },
+      { afterSave: guard?.saved }
+    );
   const raw = readRawConfigMock(configPath, files);
   const prevTts = isObject(raw.tts) ? raw.tts : {};
   const nextTts = updater({ ...prevTts });
@@ -1061,7 +1071,7 @@ export function voicePresetLines(config, deps = {}) {
  * @param {{
  *   model?: string, device?: string, steps?: number | null, codecDecoder?: string | null
  * }} update
- * @param {{ fs?: Pick<typeof fs, 'readFileSync' | 'writeFileSync'>, configFile?: string }} [deps]
+ * @param {{ fs?: Pick<typeof fs, 'readFileSync' | 'writeFileSync'>, configFile?: string, guard?:ActivationGuard }} [deps]
  * @returns {{
  *   preset: string | null,
  *   model: string,
@@ -1210,7 +1220,8 @@ export function applyModelConfig(_dir, update, deps = {}) {
       };
       return next;
     },
-    deps.fs
+    deps.fs,
+    deps.guard
   );
   return result;
 }
@@ -1375,8 +1386,9 @@ function restoreTts(file, previous, saved) {
  * @param {ReturnType<typeof parseModelOptions>} opts
  * @param {string} configFile
  * @param {'model' | 'on'} command
+ * @param {ActivationGuard} [guard]
  */
-async function changeModel(prev, opts, configFile, command) {
+async function changeModel(prev, opts, configFile, command, guard) {
   const model = opts.model === undefined ? prev.model : resolveModelPreset(opts.model).model;
   if (isPddModel(model)) {
     const version = spawnSync(prev.speech, ['--version'], {
@@ -1390,7 +1402,7 @@ async function changeModel(prev, opts, configFile, command) {
     }
   }
   const previous = loadRawConfig(configFile).tts ?? {};
-  const applied = applyModelConfig(DIR, opts, { configFile });
+  const applied = applyModelConfig(DIR, opts, { configFile, guard });
   const config = loadConfig(configFile, { voiceDir: DIR });
   printModel(command === 'model' ? 'config.json updated' : 'model', applied);
   const changed = modelChanged(prev, config);
@@ -1507,12 +1519,12 @@ function ensureWav(inputPath, sampleRate = 44100) {
 /**
  * Keep ownership of newly spawned services until the language and voice flag
  * are committed. Never stop a pre-existing Japanese engine on cancellation.
- * @param {string[]} args @param {()=>void} check @param {()=>void} commit
+ * @param {string[]} args @param {ActivationGuard} guard @param {()=>void} commit
  * @param {AbortSignal} [signal]
- * @param {(argv:string[], own:(child:SpawnedChild)=>void)=>Promise<number>} [start]
+ * @param {(argv:string[], own:(child:SpawnedChild)=>void, guard:ActivationGuard)=>Promise<number>} [start]
  * @param {string} [stateDir]
  */
-export function activatePrepared(args, check, commit, signal, start = main, stateDir = STATE_DIR) {
+export function activatePrepared(args, guard, commit, signal, start = main, stateDir = STATE_DIR) {
   return withEngineLock(stateDir, async () => {
     const children = new Set(/** @type {SpawnedChild[]} */ ([]));
     const cancel = () => {
@@ -1520,14 +1532,18 @@ export function activatePrepared(args, check, commit, signal, start = main, stat
       children.clear();
     };
     signal?.throwIfAborted();
-    check();
+    guard.check();
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      const code = await start(['on', ...args], (child) => {
-        children.add(child);
-        child.once?.('exit', () => children.delete(child));
-        signal?.throwIfAborted();
-      });
+      const code = await start(
+        ['on', ...args],
+        (child) => {
+          children.add(child);
+          child.once?.('exit', () => children.delete(child));
+          signal?.throwIfAborted();
+        },
+        guard
+      );
       signal?.throwIfAborted();
       if (code === 0) {
         commit();
@@ -1541,8 +1557,8 @@ export function activatePrepared(args, check, commit, signal, start = main, stat
   });
 }
 
-/** @param {string[]} [argv] @param {(child:SpawnedChild)=>void} [own] */
-async function main(argv = process.argv.slice(2), own) {
+/** @param {string[]} [argv] @param {(child:SpawnedChild)=>void} [own] @param {ActivationGuard} [guard] */
+async function main(argv = process.argv.slice(2), own, guard) {
   let [command, ...rest] = argv;
   if (command && (command === '--model' || command.startsWith('--model='))) {
     command = 'model';
@@ -1639,7 +1655,7 @@ async function main(argv = process.argv.slice(2), own) {
       opts.steps !== undefined ||
       opts.codecDecoder !== undefined
     ) {
-      ({ config, reloaded } = await changeModel(config, opts, configFile, 'on'));
+      ({ config, reloaded } = await changeModel(config, opts, configFile, 'on', guard));
     }
     const services = engineDeps(config);
     if (own) {

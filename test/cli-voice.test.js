@@ -34,6 +34,70 @@ function io(over = {}) {
 const json = (/** @type {string} */ file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('echan voice', () => {
+  it('does not reactivate on top of a newer off during startup with model options', async () => {
+    const file = path.join(fresh(), 'config.json');
+    const t = io({
+      settingsFile: file,
+      prepare: vi.fn(),
+      /** @type {typeof import('../src/voice/voice.js').activatePrepared} */
+      activate: async (_args, guard, commit) => {
+        guard.check();
+        await main(['voice', 'off'], io({ settingsFile: file }).deps);
+        commit();
+        return 0;
+      },
+    });
+    writeFileSync(file, JSON.stringify({ voice: false, tts: { language: 'en' } }));
+    expect(await main(['voice', 'on', '--device', 'cpu'], t.deps)).toBe(1);
+    expect(json(file).voice).toBe(false);
+  });
+  it('keeps the terminal interrupt handler through startup and releases it afterwards', async () => {
+    const before = process.listeners('SIGINT');
+    let interrupted = false;
+    const t = io({
+      prepare: vi.fn(),
+      /** @type {typeof import('../src/voice/voice.js').activatePrepared} */
+      activate: async (_args, _check, _commit, signal) => {
+        const cancel = process.listeners('SIGINT').find((fn) => !before.includes(fn));
+        cancel?.('SIGINT');
+        interrupted = !!signal?.aborted;
+        return 1;
+      },
+    });
+    writeFileSync(t.deps.settingsFile, JSON.stringify({ voice: false, tts: { language: 'en' } }));
+    expect(await main(['voice', 'on'], t.deps)).toBe(1);
+    expect(interrupted).toBe(true);
+    expect(process.listeners('SIGINT')).toEqual(before);
+  });
+  it('a later selection of the current language cancels a pending switch', async () => {
+    const file = path.join(fresh(), 'config.json');
+    writeFileSync(file, JSON.stringify({ voice: true, tts: { language: 'ja' } }));
+    const t = io({
+      settingsFile: file,
+      prepare: async () => {
+        await main(['voice', 'language', 'ja'], io({ settingsFile: file }).deps);
+      },
+    });
+    expect(await main(['voice', 'language', 'zh'], t.deps)).toBe(1);
+    expect(json(file).tts.language).toBe('ja');
+  });
+  it('drops a pending whisper after voice stop advances playback generation', async () => {
+    const t = io();
+    const state = path.join(t.dir, 'voice', 'state');
+    mkdirSync(state, { recursive: true });
+    writeFileSync(
+      t.deps.settingsFile,
+      JSON.stringify({ voice: true, control: true, tts: { language: 'en' } })
+    );
+    const deps = {
+      ...t.deps,
+      prepare: async () => {
+        writeFileSync(path.join(state, 'generation'), 'new');
+      },
+    };
+    expect(await main(['say', '[whisper] Hello.'], deps)).toBe(1);
+    expect(t.request).not.toHaveBeenCalled();
+  });
   it('migrates pending English before deciding whether to enable speech', async () => {
     const prepare = vi.fn().mockRejectedValue(Error('cancelled'));
     const t = io({ prepare });
@@ -80,8 +144,8 @@ describe('echan voice', () => {
     const t = io({
       prepare,
       /** @type {typeof import('../src/voice/voice.js').activatePrepared} */
-      activate: async (_args, check, commit) => {
-        check();
+      activate: async (_args, guard, commit) => {
+        guard.check();
         commit();
         return 0;
       },

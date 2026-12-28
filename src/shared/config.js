@@ -226,7 +226,7 @@ export function loadFlags(file) {
  * Atomically updates `<dataDir>/config.json` under the config lock.
  * @param {string} file
  * @param {(current: Record<string, any>) => Record<string, any>} updater
- * @param {LockOptions} [options]
+ * @param {LockOptions & {afterSave?:()=>void}} [options]
  * @returns {Record<string, any>}
  */
 export function updateConfig(file, updater, options) {
@@ -236,6 +236,9 @@ export function updateConfig(file, updater, options) {
       const current = loadRawConfig(file);
       const next = updater({ ...current });
       saveJson(file, next);
+      // An activation with model options must recognize its own write before
+      // another process can save a newer voice-off request.
+      options?.afterSave?.();
       return next;
     },
     options
@@ -261,7 +264,7 @@ export function setFlag(file, name, on, options) {
  * Atomically updates `config.tts` without modifying top-level feature flags.
  * @param {string} file
  * @param {(currentTts: Record<string, any>) => Record<string, any>} updater
- * @param {LockOptions} [options]
+ * @param {LockOptions & {afterSave?:()=>void}} [options]
  * @returns {Record<string, any>}
  */
 export function updateTtsConfig(file, updater, options) {

@@ -26,7 +26,7 @@ test('cancelling startup stops only services spawned by the pending activation',
     return 0;
   });
   await expect(
-    activatePrepared([], () => {}, commit, abort.signal, start, fresh())
+    activatePrepared([], { check: vi.fn(), saved: vi.fn() }, commit, abort.signal, start, fresh())
   ).rejects.toThrow();
   expect(kill).toHaveBeenCalledTimes(1);
   expect(commit).not.toHaveBeenCalled();
@@ -38,7 +38,7 @@ test('a successful activation hands off services once and leaves them running', 
   expect(
     await activatePrepared(
       [],
-      () => {},
+      { check: vi.fn(), saved: vi.fn() },
       commit,
       abort.signal,
       async (_args, own) => {
@@ -206,6 +206,19 @@ test('existing Drama files still need an offline worker check', async () => {
     undefined,
     expect.any(Function)
   );
+});
+test('changing the device or speech worker invalidates a cached whisper check', async () => {
+  put(path.join(dir, 'whisper.gguf'));
+  const probe = vi.fn(async () => sample);
+  await prepareVoice('en-whisper', { probe });
+  put(path.join(dir, 'config.json'), JSON.stringify({ tts: { device: 'cpu' } }));
+  await prepareVoice('en-whisper', { probe });
+  put(
+    path.join(dir, 'config.json'),
+    JSON.stringify({ tts: { device: 'cpu', speech: 'missing-worker' } })
+  );
+  await prepareVoice('en-whisper', { probe });
+  expect(probe).toHaveBeenCalledTimes(3);
 });
 test('rechecks an approved plan when someone else finishes setup during consent', async () => {
   const install = vi.spyOn(assets, 'installAsset').mockRejectedValue(Error('duplicate download'));
