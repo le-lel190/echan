@@ -2,6 +2,7 @@ import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import path from 'node:path';
 import {
   chmodSync,
+  copyFileSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -11,10 +12,11 @@ import {
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { link, mkdir, rm, rmdir } from 'node:fs/promises';
 import { tarBinary } from '../cli/assets.js';
 import { fresh } from './support.js';
-import { prepareVoice, voicePlan } from '../cli/voice-setup.js';
+import { prepareVoice, voicePlan, windowsExecutable } from '../cli/voice-setup.js';
 import { installAsset, run, weights } from '../cli/voice-assets.js';
 import * as assets from '../cli/voice-assets.js';
 import * as voices from '../src/voice/english.js';
@@ -85,17 +87,58 @@ function put(/** @type {string} */ file, content = 'sample') {
   writeFileSync(file, content);
 }
 function putWorker(/** @type {string} */ file) {
-  put(file);
-  if (process.platform === 'win32') {
-    const stub = Buffer.alloc(128);
-    stub.write('MZ');
-    stub.writeUInt32LE(64, 60);
-    stub.write('PE', 64);
-    stub.writeUInt16LE(2, 86);
-    writeFileSync(file, stub);
-  }
+  mkdirSync(path.dirname(file), { recursive: true });
+  const source =
+    process.platform === 'win32'
+      ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'where.exe')
+      : '/bin/true';
+  copyFileSync(source, file);
   chmodSync(file, 0o700);
 }
+test('rejects a worker truncated immediately after its PE signature and file header', () => {
+  const file = path.join(dir, 'broken.exe');
+  const stub = Buffer.alloc(128);
+  stub.write('MZ');
+  stub.writeUInt32LE(64, 60);
+  stub.write('PE', 64);
+  stub.writeUInt16LE(2, 86);
+  writeFileSync(file, stub);
+  if (process.platform === 'win32') {
+    vi.stubEnv('ECHAN_VOX_SERVER', file);
+    expect(() => voicePlan('zh')).toThrow('ECHAN_VOX_SERVER');
+  }
+  expect(windowsExecutable(file)).toBe(false);
+});
+test('checks PE structure on every host without executing the supplied file', () => {
+  const file = path.join(dir, 'partial.exe');
+  const header = Buffer.alloc(512);
+  const invalid = () => {
+    writeFileSync(file, header);
+    expect(windowsExecutable(file)).toBe(false);
+  };
+  expect(windowsExecutable('notes.txt')).toBe(false);
+  put(file, 'short');
+  expect(windowsExecutable(file)).toBe(false);
+  invalid();
+  header.write('MZ');
+  header.writeUInt32LE(64, 60);
+  invalid();
+  header.write('PE', 64);
+  header.writeUInt16LE(1, 70);
+  header.writeUInt16LE(240, 84);
+  header.writeUInt16LE(0x2002, 86);
+  invalid();
+  header.writeUInt16LE(2, 86);
+  invalid();
+  header.writeUInt16LE(0x20b, 88);
+  header.writeUInt16LE(16, 70);
+  invalid();
+  header.writeUInt16LE(1, 70);
+  const section = 88 + 240;
+  header.writeUInt32LE(4096, section + 16);
+  header.writeUInt32LE(512, section + 20);
+  invalid();
+});
 function speechSettings(speech = process.execPath, device = 'auto') {
   put(path.join(dir, 'config.json'), JSON.stringify({ tts: { speech, device } }));
 }
@@ -167,6 +210,43 @@ test('invalid projector destinations block even the first model download', async
   await expect(prepareVoice('zh', { yes: true })).rejects.toThrow(/regular file/);
   expect(fetch).not.toHaveBeenCalled();
 });
+test('a directory in the Kitten snapshot fails before requesting runtime installation', async () => {
+  const repo = path.join(dir, 'kitten', 'cache', 'models--KittenML--kitten-tts-2');
+  const rev = 'a'.repeat(40);
+  put(path.join(repo, 'refs/main'), rev);
+  mkdirSync(path.join(repo, 'snapshots', rev, 'lm/model-ternary.safetensors'), { recursive: true });
+  const ask = vi.fn();
+  await expect(prepareVoice('en', { ask })).rejects.toThrow(/regular file/);
+  expect(ask).not.toHaveBeenCalled();
+});
+test('cancelling synthesis holds the setup lock until the probe worker closes', async () => {
+  put(path.join(dir, 'VoxCPM2-BF16.gguf'));
+  put(path.join(dir, 'mmproj-VoxCPM2-BF16.gguf'));
+  const abort = new AbortController();
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill: vi.fn(),
+  });
+  vi.mocked(spawn).mockImplementationOnce(() => {
+    setImmediate(() => abort.abort());
+    return /** @type {any} */ (child);
+  });
+  const lock = path.join(dir, 'voice-tools', 'setup.lock');
+  const done = vi.fn();
+  const pending = prepareVoice('zh', { signal: abort.signal }).catch((error) =>
+    done(error.message)
+  );
+  await vi.waitFor(() => expect(child.kill).toHaveBeenCalled());
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const held = existsSync(lock) && !done.mock.calls.length;
+  child.emit('close', 1);
+  await pending;
+  expect(held).toBe(true);
+  expect(existsSync(lock)).toBe(false);
+  expect(done).toHaveBeenCalledWith('Voice setup cancelled.');
+});
 test('unlock failure preserves both the primary error and retry instructions', async () => {
   put(path.join(dir, 'VoxCPM2-BF16.gguf'));
   put(path.join(dir, 'mmproj-VoxCPM2-BF16.gguf'));
@@ -189,6 +269,10 @@ test('unsupported runtime builds fail before prompting', async () => {
   try {
     delete assets.builds[platform];
     await expect(prepareVoice('en', { ask })).rejects.toThrow('Install Kitten manually');
+    vi.stubEnv('PATH', undefined);
+    vi.stubEnv('ECHAN_VOX_SERVER', undefined);
+    vi.spyOn(os, 'homedir').mockReturnValue(dir);
+    await expect(prepareVoice('zh', { ask })).rejects.toThrow('Install llama-server');
     expect(ask).not.toHaveBeenCalled();
   } finally {
     assets.builds[platform] = saved;
@@ -391,6 +475,32 @@ test('rechecks an approved plan when someone else finishes setup during consent'
     probe: async () => sample,
   });
   expect(install).not.toHaveBeenCalled();
+});
+test('does not redownload when a concurrent installer has already validated the voice', async () => {
+  const probe = vi.fn(async () => sample);
+  await prepareVoice('zh', {
+    probe,
+    ask: async () => {
+      put(path.join(dir, 'VoxCPM2-BF16.gguf'));
+      put(path.join(dir, 'mmproj-VoxCPM2-BF16.gguf'));
+      await prepareVoice('zh', { probe });
+      return 'yes';
+    },
+  });
+  expect(probe).toHaveBeenCalledTimes(1);
+  expect(fetch).not.toHaveBeenCalled();
+});
+test('a newly required download needs fresh consent', async () => {
+  put(path.join(dir, 'VoxCPM2-BF16.gguf'));
+  await expect(
+    prepareVoice('zh', {
+      ask: async () => {
+        vi.stubEnv('ECHAN_VOX_DIR', path.join(dir, 'different'));
+        return 'yes';
+      },
+    })
+  ).rejects.toThrow('requirements changed');
+  expect(fetch).not.toHaveBeenCalled();
 });
 test('uses the local server, fills only the missing projector and caches successful validation', async () => {
   put(path.join(dir, 'VoxCPM2-BF16.gguf'));

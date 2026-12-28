@@ -4,7 +4,7 @@ import {
   accessSync,
   closeSync,
   constants,
-  existsSync,
+  fstatSync,
   openSync,
   readSync,
   readFileSync,
@@ -34,7 +34,7 @@ import {
 
 /** Windows X_OK only checks existence. Read the PE headers without running
  * user-specified tools or loading the full binary before consent. @param {string} file */
-function windowsExecutable(file) {
+export function windowsExecutable(file) {
   if (!/\.(?:exe|com)$/i.test(file)) return false;
   const fd = openSync(file, 'r');
   try {
@@ -45,7 +45,28 @@ function windowsExecutable(file) {
     if (readSync(fd, header, 0, 24, offset) !== 24 || header.readUInt32LE(0) !== 0x4550)
       return false;
     // IMAGE_FILE_EXECUTABLE_IMAGE must be set, IMAGE_FILE_DLL must be clear.
-    return (header.readUInt16LE(22) & 0x2002) === 2;
+    if ((header.readUInt16LE(22) & 0x2002) !== 2) return false;
+    const sections = header.readUInt16LE(6);
+    const optionalSize = header.readUInt16LE(20);
+    if (!sections || sections > 96 || optionalSize < 96) return false;
+    const table = offset + 24 + optionalSize;
+    const size = fstatSync(fd).size;
+    if (table + 40 * sections > size) return false;
+    if (readSync(fd, header, 0, 2, offset + 24) !== 2) return false;
+    const magic = header.readUInt16LE(0);
+    if (magic !== 0x10b && magic !== 0x20b) return false;
+    if (magic === 0x20b && optionalSize < 112) return false;
+    // A partial copy may still contain intact DOS and PE headers.
+    let hasData = false;
+    for (let i = 0; i < sections; i++) {
+      if (readSync(fd, header, 0, 40, table + i * 40) !== 40) return false;
+      const bytes = header.readUInt32LE(16);
+      const start = header.readUInt32LE(20);
+      if (!bytes) continue;
+      if (start < table + 40 * sections || start + bytes > size) return false;
+      hasData = true;
+    }
+    return hasData;
   } finally {
     closeSync(fd);
   }
@@ -154,6 +175,14 @@ async function installKitten(ui, runtime) {
   });
 }
 
+/** Validate every destination before scheduling any downloads. @param {string} file */
+function hasModel(file) {
+  const existing = statSync(file, { throwIfNoEntry: false });
+  if (existing && !existing.isFile()) throw Error('Expected a regular file at ' + file);
+  if (!existing) requireVacant(file);
+  return !!existing;
+}
+
 /** @param {Target} target */
 export function voicePlan(target) {
   const build = builds[process.platform + '-' + process.arch];
@@ -185,7 +214,7 @@ export function voicePlan(target) {
       ]),
       ...snapshot(cache, 'ResembleAI--chatterbox-turbo', ['s3gen_meanflow.safetensors']),
     ];
-    if (cached.length !== 5 || !cached.every((file) => existsSync(file))) {
+    if (cached.filter(hasModel).length !== 5) {
       steps.push({
         detail: 'KittenTTS 2 and vocoder from Hugging Face (about 2.1 GB)',
         install: (ui) =>
@@ -219,10 +248,7 @@ export function voicePlan(target) {
     for (const [index, file] of paths.entries()) {
       const asset = weights[whisper ? 2 : index];
       files.push(file);
-      const existing = statSync(file, { throwIfNoEntry: false });
-      if (existing && !existing.isFile()) throw Error('Expected a regular file at ' + file);
-      if (!existing) {
-        requireVacant(file);
+      if (!hasModel(file)) {
         steps.push({
           detail:
             path.basename(asset.url) +
@@ -275,7 +301,7 @@ async function probe(target, ui) {
       throw Error('No usable audio from the voice.');
     return sample;
   } finally {
-    stopEnglish();
+    await stopEnglish({ wait: true });
   }
 }
 

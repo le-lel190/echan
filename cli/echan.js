@@ -991,6 +991,27 @@ function motionCueNames(deps) {
   }
 }
 
+/** Capture before any asynchronous cue lookup, import, setup or daemon start.
+ * @param {string} text @param {Deps} deps */
+function pendingWhisper(text, deps) {
+  if (!/^\s*\[(?:whispers?|囁き)\]/.test(text)) return;
+  const file = settingsFileOf(deps);
+  const { voice, control } = loadFlags(file);
+  if (!voice || !control) return;
+  const revision = voiceRevision(file);
+  const config = loadConfig(file);
+  if (config.language !== 'en') return;
+  const voiceDir =
+    (deps.env ?? process.env).ECHAN_VOICE_DIR || path.join(deps.root ?? ROOT, 'src', 'voice');
+  const generation = path.join(voiceDir, 'state', 'generation');
+  const playback = playbackGeneration(generation);
+  const check = () => {
+    if (voiceRevision(file) !== revision || playbackGeneration(generation) !== playback)
+      throw Error('Playback stopped or voice settings changed. Whisper cancelled.');
+  };
+  return { config, check };
+}
+
 /** @param {string[]} args @param {Deps} deps */
 async function runSay(args, deps) {
   const { values, positionals } = parseArgs({
@@ -1001,6 +1022,7 @@ async function runSay(args, deps) {
   if (positionals.length === 0) throw new UsageError('say takes the line to speak');
   /** @type {{ text: string, cue?: string | null, wait?: boolean }} */
   const body = { text: positionals.join(' ') };
+  const whisper = pendingWhisper(body.text, deps);
   if (values.cue !== undefined) {
     if (values.cue === 'none') body.cue = null;
     else {
@@ -1019,27 +1041,12 @@ async function runSay(args, deps) {
     }
   }
   if (values.wait) body.wait = true;
-  const file = settingsFileOf(deps);
-  if (
-    /^\s*\[(?:whispers?|囁き)\]/.test(body.text) &&
-    loadFlags(file).voice &&
-    loadFlags(file).control
-  ) {
-    const config = loadConfig(file);
-    if (config.language === 'en') {
-      const line = (await import('../src/voice/say.js')).sayLine(body.text, config);
-      if (line.ok && line.tag === '[囁き]') {
-        const revision = voiceRevision(file);
-        const voiceDir =
-          (deps.env ?? process.env).ECHAN_VOICE_DIR || path.join(deps.root ?? ROOT, 'src', 'voice');
-        const generation = path.join(voiceDir, 'state', 'generation');
-        const playback = playbackGeneration(generation);
-        await prepare(deps, 'en-whisper');
-        return sendSpeech(deps, body, '/v1/say', () => {
-          if (voiceRevision(file) !== revision || playbackGeneration(generation) !== playback)
-            throw Error('Playback stopped or voice settings changed. Whisper cancelled.');
-        });
-      }
+  if (whisper) {
+    const line = (await import('../src/voice/say.js')).sayLine(body.text, whisper.config);
+    if (line.ok && line.tag === '[囁き]') {
+      whisper.check();
+      await prepare(deps, 'en-whisper');
+      return sendSpeech(deps, body, '/v1/say', whisper.check);
     }
   }
   return sendSpeech(deps, body, '/v1/say');

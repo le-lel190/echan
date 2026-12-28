@@ -37,6 +37,36 @@ function io(over = {}) {
 const json = (/** @type {string} */ file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('echan voice', () => {
+  it.each(['ja', 'zh'])(
+    'keeps %s whispers independent of English setup state',
+    async (language) => {
+      const prepare = vi.fn(),
+        t = io({ prepare });
+      writeFileSync(
+        t.deps.settingsFile,
+        JSON.stringify({ voice: true, control: true, tts: { language } })
+      );
+      mkdirSync(path.join(t.dir, 'voice', 'state', 'generation'), { recursive: true });
+      expect(await main(['say', '[囁き] おやすみ。'], t.deps)).toBe(0);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(t.request).toHaveBeenCalledWith(expect.objectContaining({ path: '/v1/say' }));
+    }
+  );
+  it('honors a stop while loading the whisper parser, before setup is invoked', async () => {
+    const prepare = vi.fn(),
+      t = io({ prepare });
+    const state = path.join(t.dir, 'voice', 'state');
+    mkdirSync(state, { recursive: true });
+    writeFileSync(
+      t.deps.settingsFile,
+      JSON.stringify({ voice: true, control: true, tts: { language: 'en' } })
+    );
+    const pending = main(['say', '[whisper] Hello.'], t.deps);
+    writeFileSync(path.join(state, 'generation'), 'stopped');
+    expect(await pending).toBe(1);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(t.request).not.toHaveBeenCalled();
+  });
   it('a repeated voice on supersedes an older language prompt', async () => {
     const file = path.join(fresh(), 'config.json');
     writeFileSync(file, JSON.stringify({ voice: true, tts: { language: 'en' } }));

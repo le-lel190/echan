@@ -306,9 +306,15 @@ export async function warmVoice(config) {
   worker.armIdle();
 }
 
-export function stopEnglish() {
+/** Setup must not release its lock before the child exits. Normal daemon
+ * interruptions stay nonblocking. @param {{wait?:boolean}} [options] */
+export function stopEnglish(options) {
   generation++;
   worker?.stop();
+  // The close handler clears worker. Register only if it hasn't fired yet.
+  const child = worker?.child;
+  if (options?.wait && child)
+    return new Promise((resolve) => child.once('close', () => resolve(undefined)));
 }
 
 /**
