@@ -589,7 +589,7 @@ async function runVoice(args, deps) {
               check();
               return { ...current, voice: true };
             },
-            deps.lockOptions
+            { ...deps.lockOptions, voiceIntent: true }
           );
         },
         signal
@@ -1035,18 +1035,24 @@ async function runSay(args, deps) {
         const generation = path.join(voiceDir, 'state', 'generation');
         const playback = playbackGeneration(generation);
         await prepare(deps, 'en-whisper');
-        if (voiceRevision(file) !== revision || playbackGeneration(generation) !== playback)
-          throw Error('Playback stopped or voice settings changed. Whisper cancelled.');
+        return sendSpeech(deps, body, '/v1/say', () => {
+          if (voiceRevision(file) !== revision || playbackGeneration(generation) !== playback)
+            throw Error('Playback stopped or voice settings changed. Whisper cancelled.');
+        });
       }
     }
   }
   return sendSpeech(deps, body, '/v1/say');
 }
 
-/** @param {Deps} deps @param {{text:string,cue?:string|null,wait?:boolean}} body @param {string} route */
-async function sendSpeech(deps, body, route) {
+/** @param {Deps} deps @param {{text:string,cue?:string|null,wait?:boolean}} body @param {string} route
+ * @param {()=>void} [beforePost] */
+async function sendSpeech(deps, body, route, beforePost) {
   const timeoutMs = body.wait ? SAY_WAIT_MS : SAY_START_MS;
-  const post = () => call(deps, route, { json: body, daemon: true, timeoutMs });
+  const post = () => {
+    beforePost?.();
+    return call(deps, route, { json: body, daemon: true, timeoutMs });
+  };
   let res = await unlessDown(post());
   if (res === undefined) {
     if (!(await startDaemonDetached(deps))) {

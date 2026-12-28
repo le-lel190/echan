@@ -11,7 +11,7 @@ import {
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { link, mkdir, rm } from 'node:fs/promises';
+import { link, mkdir, rm, rmdir } from 'node:fs/promises';
 import { tarBinary } from '../cli/assets.js';
 import { fresh } from './support.js';
 import { prepareVoice, voicePlan } from '../cli/voice-setup.js';
@@ -84,6 +84,21 @@ function put(/** @type {string} */ file, content = 'sample') {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, content);
 }
+function putWorker(/** @type {string} */ file) {
+  put(file);
+  if (process.platform === 'win32') {
+    const stub = Buffer.alloc(128);
+    stub.write('MZ');
+    stub.writeUInt32LE(64, 60);
+    stub.write('PE', 64);
+    stub.writeUInt16LE(2, 86);
+    writeFileSync(file, stub);
+  }
+  chmodSync(file, 0o700);
+}
+function speechSettings(speech = process.execPath, device = 'auto') {
+  put(path.join(dir, 'config.json'), JSON.stringify({ tts: { speech, device } }));
+}
 const asset = {
   url: 'https://example.org/mock',
   hash: createHash('sha256').update('vox').digest('hex'),
@@ -131,6 +146,42 @@ test('a configured directory cannot be used as a worker', () => {
   expect(() => voicePlan('zh')).toThrow('ECHAN_VOX_SERVER');
   expect(() => voicePlan('en')).toThrow('ECHAN_KITTEN_PYTHON');
 });
+test('missing speech.cpp prevents the Drama download prompt', async () => {
+  put(
+    path.join(dir, 'config.json'),
+    JSON.stringify({ tts: { speech: path.join(dir, 'missing') } })
+  );
+  const ask = vi.fn();
+  await expect(prepareVoice('en-whisper', { ask })).rejects.toThrow(/speech\.cpp/);
+  expect(ask).not.toHaveBeenCalled();
+});
+test('a non-executable document cannot start a model download', async () => {
+  const worker = path.join(dir, 'doc.md');
+  put(worker);
+  vi.stubEnv('ECHAN_VOX_SERVER', worker);
+  await expect(prepareVoice('zh', { yes: true })).rejects.toThrow('ECHAN_VOX_SERVER');
+  expect(fetch).not.toHaveBeenCalled();
+});
+test('invalid projector destinations block even the first model download', async () => {
+  mkdirSync(path.join(dir, 'mmproj-VoxCPM2-BF16.gguf'));
+  await expect(prepareVoice('zh', { yes: true })).rejects.toThrow(/regular file/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+test('unlock failure preserves both the primary error and retry instructions', async () => {
+  put(path.join(dir, 'VoxCPM2-BF16.gguf'));
+  put(path.join(dir, 'mmproj-VoxCPM2-BF16.gguf'));
+  vi.mocked(rmdir).mockRejectedValueOnce(Error('busy'));
+  const report = vi.fn();
+  await expect(
+    prepareVoice('zh', {
+      probe: async () => {
+        throw Error('model invalid');
+      },
+      report,
+    })
+  ).rejects.toThrow('model invalid');
+  expect(report).toHaveBeenCalledWith(expect.stringContaining('setup.lock'));
+});
 test('unsupported runtime builds fail before prompting', async () => {
   const platform = process.platform + '-' + process.arch;
   const saved = assets.builds[platform];
@@ -147,7 +198,7 @@ test('checks a worker in PATH using platform-specific executable rules', () => {
   const win = process.platform === 'win32';
   const exe = win ? 'Vox.EXE' : 'vox';
   const file = path.join(dir, exe);
-  put(file);
+  putWorker(file);
   vi.stubEnv('PATH', win ? '"' + dir + '"' : dir);
   vi.stubEnv('ECHAN_VOX_SERVER', exe);
   if (!win) {
@@ -270,6 +321,8 @@ test('subprocess failures include the step but no child output', async () => {
 test.each(/** @type {const} */ (['en', 'zh', 'en-whisper']))(
   'approval required for missing %s assets',
   async (kind) => {
+    if (kind === 'en-whisper') speechSettings();
+    const before = readdirSync(dir);
     const ask = vi.fn(async () => 'n');
     await expect(prepareVoice(kind, {})).rejects.toThrow('voice setup ' + kind + ' --yes');
     await expect(prepareVoice(kind, { ask })).rejects.toThrow('cancelled');
@@ -279,7 +332,7 @@ test.each(/** @type {const} */ (['en', 'zh', 'en-whisper']))(
       )
     );
     expect(fetch).not.toHaveBeenCalled();
-    expect(readdirSync(dir)).toEqual([]);
+    expect(readdirSync(dir)).toEqual(before);
   }
 );
 test('explicitly configured missing executables are never replaced', () => {
@@ -289,6 +342,7 @@ test('explicitly configured missing executables are never replaced', () => {
   expect(() => voicePlan('zh')).toThrow('ECHAN_VOX_SERVER');
 });
 test('English whisper is an independent, one-file download', async () => {
+  speechSettings();
   const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => put(file));
   const probe = vi.fn(async () => sample);
   await prepareVoice('en-whisper', { yes: true, probe });
@@ -299,6 +353,7 @@ test('English whisper is an independent, one-file download', async () => {
   expect(existsSync(path.join(dir, 'kitten'))).toBe(false);
 });
 test('existing Drama files still need an offline worker check', async () => {
+  speechSettings();
   put(path.join(dir, 'whisper.gguf'), 'not a GGUF');
   const take = vi.spyOn(voices, 'englishTake').mockRejectedValue(Error('invalid model'));
   await expect(prepareVoice('en-whisper', {})).rejects.toThrow('invalid model');
@@ -311,17 +366,19 @@ test('existing Drama files still need an offline worker check', async () => {
   );
 });
 test('changing the device or speech worker invalidates a cached whisper check', async () => {
+  speechSettings();
   put(path.join(dir, 'whisper.gguf'));
   const probe = vi.fn(async () => sample);
   await prepareVoice('en-whisper', { probe });
-  put(path.join(dir, 'config.json'), JSON.stringify({ tts: { device: 'cpu' } }));
+  speechSettings(process.execPath, 'cpu');
   await prepareVoice('en-whisper', { probe });
-  put(
-    path.join(dir, 'config.json'),
-    JSON.stringify({ tts: { device: 'cpu', speech: 'missing-worker' } })
-  );
+  const other = path.join(dir, 'other.exe');
+  putWorker(other);
+  speechSettings(other, 'cpu');
   await prepareVoice('en-whisper', { probe });
   expect(probe).toHaveBeenCalledTimes(3);
+  speechSettings('missing-worker', 'cpu');
+  await expect(prepareVoice('en-whisper', { probe })).rejects.toThrow(/speech\.cpp/);
 });
 test('rechecks an approved plan when someone else finishes setup during consent', async () => {
   const install = vi.spyOn(assets, 'installAsset').mockRejectedValue(Error('duplicate download'));
@@ -355,8 +412,8 @@ test('a managed server is installed only when no server exists; failed checks re
   vi.stubEnv('PATH', '');
   vi.spyOn(os, 'homedir').mockReturnValue(dir);
   const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => {
-    put(file);
-    chmodSync(file, 0o700);
+    if (file === managedServer()) putWorker(file);
+    else put(file);
   });
   const take = vi
     .spyOn(voices, 'englishTake')
@@ -372,8 +429,7 @@ test('a managed server is installed only when no server exists; failed checks re
 });
 test('private Kitten venv, cache, preview rejection and retry do not download Drama', async () => {
   const install = vi.spyOn(assets, 'installAsset').mockImplementation(async (_, file) => {
-    put(file);
-    chmodSync(file, 0o700);
+    putWorker(file);
   });
   const cmd = vi.spyOn(assets, 'run').mockImplementation(async (bin, args) => {
     if (args[0] === 'venv') {
@@ -381,8 +437,7 @@ test('private Kitten venv, cache, preview rejection and retry do not download Dr
         args.at(-1) ?? '',
         process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'
       );
-      put(python);
-      chmodSync(python, 0o700);
+      putWorker(python);
     }
     if (args.includes('--prepare')) {
       for (const [repo, names] of [

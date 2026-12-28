@@ -1,12 +1,29 @@
 // Loaded only by explicit voice commands, never by the daemon or a hook.
 import path from 'node:path';
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import { mkdir, rename, rmdir, writeFile } from 'node:fs/promises';
 import { dataDir, settingsPath } from '../src/shared/paths.js';
 import { loadConfig } from '../src/voice/config.js';
 import { dramaPath, englishTake, kittenPaths, stopEnglish } from '../src/voice/english.js';
 import { managedServer, voxCommand } from '../src/voice/vox.js';
-import { builds, installAsset, run, weights, requireVacant, withStage } from './voice-assets.js';
+import {
+  builds,
+  installAsset,
+  run,
+  weights,
+  requireVacant,
+  withStage,
+  withCleanup,
+} from './voice-assets.js';
 
 /** @typedef {'en'|'zh'|'en-whisper'} Target */
 /** @typedef {import('./voice-assets.js').Progress} Progress */
@@ -15,11 +32,30 @@ import { builds, installAsset, run, weights, requireVacant, withStage } from './
  * preview?:(pcm:Buffer,rate:number)=>Promise<boolean>, probe?:typeof probe
  * }} Options */
 
+/** Windows X_OK only checks existence. Read the PE headers without running
+ * user-specified tools or loading the full binary before consent. @param {string} file */
+function windowsExecutable(file) {
+  if (!/\.(?:exe|com)$/i.test(file)) return false;
+  const fd = openSync(file, 'r');
+  try {
+    const header = Buffer.alloc(64);
+    if (readSync(fd, header, 0, 64, 0) !== 64 || header.toString('ascii', 0, 2) !== 'MZ')
+      return false;
+    const offset = header.readUInt32LE(60);
+    if (readSync(fd, header, 0, 24, offset) !== 24 || header.readUInt32LE(0) !== 0x4550)
+      return false;
+    // IMAGE_FILE_EXECUTABLE_IMAGE must be set, IMAGE_FILE_DLL must be clear.
+    return (header.readUInt16LE(22) & 0x2002) === 2;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** @param {string} file */
 function canRun(file) {
   try {
     if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-    if (process.platform === 'win32') return !/\.(?:cmd|bat)$/i.test(file);
+    if (process.platform === 'win32') return windowsExecutable(file);
     accessSync(file, constants.X_OK);
     return true;
   } catch {
@@ -32,7 +68,7 @@ function executable(command) {
   if (path.isAbsolute(command) || command.includes(path.sep) || command.includes('/'))
     return canRun(command) ? command : undefined;
   const windows = process.platform === 'win32';
-  const exe = windows && !/\.(?:exe|cmd|bat)$/i.test(command) ? command + '.exe' : command;
+  const exe = windows && !/\.(?:exe|com|cmd|bat)$/i.test(command) ? command + '.exe' : command;
   return (process.env.PATH ?? '')
     .split(path.delimiter)
     .map((p) => (windows ? p.replace(/^"(.*)"$/, '$1') : p))
@@ -183,7 +219,10 @@ export function voicePlan(target) {
     for (const [index, file] of paths.entries()) {
       const asset = weights[whisper ? 2 : index];
       files.push(file);
-      if (!existsSync(file)) {
+      const existing = statSync(file, { throwIfNoEntry: false });
+      if (existing && !existing.isFile()) throw Error('Expected a regular file at ' + file);
+      if (!existing) {
+        requireVacant(file);
         steps.push({
           detail:
             path.basename(asset.url) +
@@ -196,7 +235,14 @@ export function voicePlan(target) {
     }
   }
   const { speech, device } = target === 'en-whisper' ? loadConfig(settingsPath()) : {};
-  if (speech) files.push(executable(speech) ?? speech);
+  if (target === 'en-whisper') {
+    const worker = speech && executable(speech);
+    if (!worker)
+      throw Error(
+        'English whispers require speech.cpp. Install it or check tts.speech before downloading Drama 3.'
+      );
+    files.push(worker);
+  }
   const signature = JSON.stringify([
     speech,
     device,
@@ -270,27 +316,30 @@ export async function prepareVoice(target, options) {
       cause: error,
     });
   }
-  try {
-    // Another installer can finish while the consent window is open.
-    const current = voicePlan(target);
-    if (!current.steps.length && readFile(stamp) === current.signature) return;
-    for (const step of current.steps) {
-      if (!plan.steps.some((approved) => approved.detail === step.detail))
-        throw Error('Setup requirements changed. Try again.');
+  await withCleanup(
+    lock,
+    ui,
+    async () => {
+      // Another installer can finish while the consent window is open.
+      const current = voicePlan(target);
+      if (!current.steps.length && readFile(stamp) === current.signature) return;
+      for (const step of current.steps) {
+        if (!plan.steps.some((approved) => approved.detail === step.detail))
+          throw Error('Setup requirements changed. Try again.');
+        ui.signal.throwIfAborted();
+        await step.install(ui);
+      }
       ui.signal.throwIfAborted();
-      await step.install(ui);
-    }
-    ui.signal.throwIfAborted();
-    const installed = voicePlan(target);
-    if (installed.steps.length) throw Error('Voice files are incomplete. See docs/voice.md.');
-    ui.report('Testing ' + title + ' locally…');
-    const { pcm, rate } = await (options.probe ?? probe)(target, ui);
-    ui.signal.throwIfAborted();
-    if (options.preview && !(await options.preview(pcm, rate)))
-      throw Error('Voice setup cancelled.');
-    ui.signal.throwIfAborted();
-    await writeFile(stamp, installed.signature, { mode: 0o600 });
-  } finally {
-    await rmdir(lock);
-  }
+      const installed = voicePlan(target);
+      if (installed.steps.length) throw Error('Voice files are incomplete. See docs/voice.md.');
+      ui.report('Testing ' + title + ' locally…');
+      const { pcm, rate } = await (options.probe ?? probe)(target, ui);
+      ui.signal.throwIfAborted();
+      if (options.preview && !(await options.preview(pcm, rate)))
+        throw Error('Voice setup cancelled.');
+      ui.signal.throwIfAborted();
+      await writeFile(stamp, installed.signature, { mode: 0o600 });
+    },
+    () => rmdir(lock)
+  );
 }

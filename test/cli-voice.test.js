@@ -37,6 +37,46 @@ function io(over = {}) {
 const json = (/** @type {string} */ file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('echan voice', () => {
+  it('a repeated voice on supersedes an older language prompt', async () => {
+    const file = path.join(fresh(), 'config.json');
+    writeFileSync(file, JSON.stringify({ voice: true, tts: { language: 'en' } }));
+    const newer = io({
+      settingsFile: file,
+      prepare: vi.fn(),
+      /** @type {typeof import('../src/voice/voice.js').activatePrepared} */
+      activate: async (_args, _guard, commit) => {
+        commit();
+        return 0;
+      },
+    });
+    const older = io({
+      settingsFile: file,
+      prepare: async () => {
+        expect(await main(['voice', 'on'], newer.deps)).toBe(0);
+      },
+    });
+    expect(await main(['voice', 'language', 'zh'], older.deps)).toBe(1);
+    expect(json(file).tts.language).toBe('en');
+  });
+  it('checks a pending whisper again after daemon startup', async () => {
+    const home = fresh(),
+      generation = path.join(home, 'state', 'generation');
+    mkdirSync(path.dirname(generation));
+    let posts = 0;
+    const request = vi.fn(async (opts) => {
+      if (opts.path === '/v1/say' && ++posts === 1) throw new NotRunningError('offline');
+      if (opts.path === '/v1/status') writeFileSync(generation, 'stopped');
+      return { status: 200, json: { ok: true } };
+    });
+    const t = io({ env: { ECHAN_VOICE_DIR: home }, prepare: vi.fn(), request });
+    writeFileSync(
+      t.deps.settingsFile,
+      JSON.stringify({ voice: true, control: true, tts: { language: 'en' } })
+    );
+    expect(await main(['say', '[whisper] Good night.'], t.deps)).toBe(1);
+    expect(posts).toBe(1);
+    expect(t.err.join('')).toMatch(/Whisper cancelled/);
+  });
   it.each(['en', 'zh'])(
     'keeps a pending %s selection when bubble and progress change',
     async (language) => {

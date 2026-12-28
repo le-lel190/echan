@@ -166,11 +166,20 @@ export function requireVacant(dest) {
 export async function withStage(prefix, ui, work) {
   ui.signal.throwIfAborted();
   const tmp = await mkdtemp(prefix);
-  const cleanup = () => rm(tmp, { recursive: true, force: true, maxRetries: 3 });
+  return withCleanup(
+    tmp,
+    ui,
+    () => work(tmp),
+    () => rm(tmp, { recursive: true, force: true, maxRetries: 3 })
+  );
+}
+
+/** @param {string} folder @param {Progress} ui @param {()=>Promise<void>} work @param {()=>Promise<void>} cleanup */
+export async function withCleanup(folder, ui, work, cleanup) {
   try {
-    await work(tmp);
+    await work();
   } catch (error) {
-    await cleanup().catch(() => ui.report('Could not clean up the temporary folder: ' + tmp));
+    await cleanup().catch(() => ui.report('Could not clean up the temporary folder: ' + folder));
     if (ui.signal.aborted) throw Error('Voice setup cancelled.', { cause: error });
     throw error;
   }
