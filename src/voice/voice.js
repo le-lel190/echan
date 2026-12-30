@@ -37,6 +37,7 @@ import {
   claimGeneration,
   stopRecorded,
   matchesSpeechServer,
+  lsofHasPid,
   sameSpeechProcess,
   ownedStop,
   speechPort,
@@ -1395,7 +1396,7 @@ function ownsListener(pid, port) {
     ['-nP', '-a', '-p', String(pid), '-iTCP@127.0.0.1:' + port, '-sTCP:LISTEN', '-Fp'],
     { encoding: 'utf8', timeout: 5000 }
   );
-  return probe.status === 0 && probe.stdout.trim() === 'p' + pid;
+  return probe.status === 0 && lsofHasPid(probe.stdout, pid);
 }
 
 /** @param {string} stateDir @param {string} speech @param {number} configuredPort */

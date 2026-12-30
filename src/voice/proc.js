@@ -8,18 +8,53 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-/** A pid file can outlive its process. Check the executable and serve arguments before a reload.
- * @param {string} command @param {string} speech @param {number} port
+/** A POSIX script appears in ps with the shebang interpreter before the script path.
+ * @param {string} file @param {string} interpreter
  */
-export function matchesSpeechServer(command, speech, port) {
+function scriptInterpreterMatches(file, interpreter) {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(256);
+      const size = fs.readSync(fd, buf, 0, buf.length, 0);
+      const first = buf.toString('utf8', 0, size).split(/\r?\n/, 1)[0];
+      const match = /^#!\s*(?:\/usr\/bin\/env\s+)?([^\s-]\S*)\s*$/.exec(first);
+      if (!match) return false;
+      const name = match[1];
+      return (
+        name === interpreter || (!name.includes('/') && name === path.posix.basename(interpreter))
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** A pid file can outlive its process. Check the executable and serve arguments before a reload.
+ * @param {string} command @param {string} speech @param {number} port @param {NodeJS.Platform} platform
+ */
+export function matchesSpeechServer(command, speech, port, platform = process.platform) {
   const line = command.replaceAll('"', '').trim();
   const prefix = speech + ' serve ';
-  const normalize = (/** @type {string} */ value) =>
-    process.platform === 'win32' ? value.toLowerCase() : value;
+  if (!(line + ' ').includes(' --host 127.0.0.1 --port ' + port + ' ')) return false;
+  if (platform === 'win32') return line.toLowerCase().startsWith(prefix.toLowerCase());
+  if (line.startsWith(prefix)) return true;
+  const space = line.indexOf(' ');
   return (
-    normalize(line).startsWith(normalize(prefix)) &&
-    (line + ' ').includes(' --host 127.0.0.1 --port ' + port + ' ')
+    space > 0 &&
+    line.slice(space + 1).startsWith(prefix) &&
+    scriptInterpreterMatches(speech, line.slice(0, space))
   );
+}
+
+/** Apple lsof prints file descriptor fields even for -Fp. Match the whole process field.
+ * @param {string} output @param {number} pid
+ */
+export function lsofHasPid(output, pid) {
+  return output.split(/\r?\n/).includes('p' + pid);
 }
 
 /** @param {string | undefined} recorded @param {string | null | undefined} actual */
