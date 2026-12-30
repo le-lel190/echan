@@ -8,6 +8,25 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/** A pid file can outlive its process. Check the executable and serve arguments before a reload.
+ * @param {string} command @param {string} speech @param {number} port
+ */
+export function matchesSpeechServer(command, speech, port) {
+  const line = command.replaceAll('"', '').trim();
+  const prefix = speech + ' serve ';
+  const normalize = (/** @type {string} */ value) =>
+    process.platform === 'win32' ? value.toLowerCase() : value;
+  return (
+    normalize(line).startsWith(normalize(prefix)) &&
+    (line + ' ').includes(' --host 127.0.0.1 --port ' + port + ' ')
+  );
+}
+
+/** @param {string | undefined} recorded @param {string | null | undefined} actual */
+export function sameSpeechProcess(recorded, actual) {
+  return Boolean(recorded) && recorded === actual;
+}
+
 const GENERATION_FILE = 'generation';
 
 /**

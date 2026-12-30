@@ -948,24 +948,50 @@ function runVoice(args) {
   const setup =
     (args[0] === 'language' && args[1] !== 'ja' && loadFlags(settingsPath()).voice) ||
     (args[0] === 'on' && currentVoices().language !== 'ja');
+  const selecting = !setup;
   const child = spawn(
     process.execPath,
     [path.join(REPO_DIR, 'cli', 'echan.js'), 'voice', ...args],
     {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-      stdio: setup ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore',
+      stdio: setup
+        ? ['ignore', 'ignore', 'ignore', 'ipc']
+        : ['ignore', 'ignore', selecting ? 'pipe' : 'ignore'],
       windowsHide: true,
     }
   );
   if (setup) showVoiceSetup(child, HIDDEN);
+  let stderr = '';
+  child.stderr?.on('data', (chunk) => {
+    if (stderr.length < MAX_STDERR) stderr += String(chunk).slice(0, MAX_STDERR - stderr.length);
+  });
   let finished = false;
-  const done = () => {
+  /** @param {number | null} code */
+  const done = (code) => {
     if (finished) return;
     finished = true;
     voiceBusy = false;
+    if (quitting) return;
     refreshVoices();
+    if (selecting && code !== 0) {
+      const hint =
+        args[0] === 'language'
+          ? 'Check the voice settings and try again.'
+          : /server\.pid|previous engine did not stop/.test(stderr)
+            ? 'Stop the speech engine from the E-chan installation that started it, then try again.'
+            : 'Check the installed model and voice files, then try again.';
+      const target =
+        args[0] === 'model'
+          ? 'voice model'
+          : args[0] === 'language'
+            ? 'voice language'
+            : args[0] === 'voice'
+              ? 'speaking voice'
+              : 'voice ' + args[0];
+      dialog.showErrorBox('E-chan could not switch ' + target, hint);
+    }
   };
-  child.once('error', done);
+  child.once('error', () => done(null));
   child.once('close', done);
 }
 
