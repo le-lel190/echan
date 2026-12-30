@@ -122,6 +122,9 @@ export function appSink({ socketPath, log, fallback, request = clientRequest, to
     },
     play: (pcm, r) => {
       if (stopped) return;
+      // Match the desktop relay's rate range before allocating the device lead.
+      if (!Number.isInteger(r) || r < 8000 || r > 96000)
+        throw new RangeError('Invalid PCM sample rate');
       if (dead || (rate && r !== rate)) {
         if (!dead && stream) {
           stream.push(null);

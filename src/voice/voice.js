@@ -33,7 +33,14 @@ import {
   loadConfig,
   resolveModelPreset,
 } from './config.js';
-import { claimGeneration, stopRecorded, matchesSpeechServer, sameSpeechProcess } from './proc.js';
+import {
+  claimGeneration,
+  stopRecorded,
+  matchesSpeechServer,
+  sameSpeechProcess,
+  ownedStop,
+  speechPort,
+} from './proc.js';
 import { toSpeech } from './speech.js';
 import { readJevKey, resolveTagger } from './tag.js';
 import { voxCommand } from './vox.js';
@@ -251,6 +258,7 @@ export function stopSpeechEngine(stateDir, deps = {}) {
  * @param {Parameters<typeof startEngine>[1] & {
  *   stop?: typeof stopRecorded,
  *   claim?: typeof claimGeneration,
+ *   listening?: () => Promise<boolean>,
  *   stopDeadlineMs?: number,
  * }} deps
  * @returns {Promise<StartResult>}
@@ -259,8 +267,9 @@ export async function reloadEngine(config, stateDir, deps) {
   stopSpeechEngine(stateDir, { stop: deps.stop, claim: deps.claim });
   const pollMs = deps.pollMs ?? 200;
   const stopDeadline = Date.now() + (deps.stopDeadlineMs ?? 15_000);
+  const listening = deps.listening ?? deps.up;
   while (Date.now() < stopDeadline) {
-    if (!(await deps.up())) return startEngine(config, deps);
+    if (!(await listening())) return startEngine(config, deps);
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   return {
@@ -1385,20 +1394,14 @@ function ownsListener(pid, port) {
   return probe.status === 0 && probe.stdout.trim() === 'p' + pid;
 }
 
-/** @param {string} stateDir @param {string} speech @param {number} port */
-function speechServerPid(stateDir, speech, port) {
+/** @param {string} stateDir @param {string} speech @param {number} configuredPort */
+function speechServerPid(stateDir, speech, configuredPort) {
   try {
     const file = path.join(stateDir, 'server.pid');
     const record = JSON.parse(fs.readFileSync(file, 'utf8'));
     const { pid } = record;
-    if (
-      !Number.isSafeInteger(pid) ||
-      pid <= 0 ||
-      !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65535
-    )
-      return null;
+    const port = speechPort(configuredPort);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || port === null) return null;
     const identity = processIdentity(pid, port);
     if (
       !identity ||
@@ -1415,14 +1418,6 @@ function speechServerPid(stateDir, speech, port) {
   } catch {
     return null;
   }
-}
-
-/** @param {number | null} owner @returns {typeof stopRecorded} */
-function ownedStop(owner) {
-  return (file, names) => {
-    if (path.basename(file) !== 'server.pid') return stopRecorded(file, names);
-    if (owner !== null) stopRecorded(file, names, { ours: (pid) => pid === owner });
-  };
 }
 
 /** A slow HTTP response still means a listener is occupying the port.
@@ -1445,16 +1440,20 @@ async function engineListening(port) {
 
 /** Reloads a running engine and reports the result. @param {VoiceConfig} config */
 async function reloadRunningEngine(config) {
-  const owner = speechServerPid(STATE_DIR, config.speech, config.port);
-  if (!owner) {
-    throw new Error(
+  const ownershipError = () =>
+    new Error(
       `Missing or stale server.pid for the running speech engine on port ${config.port}. Stop it from the installation that started it, then retry.`
     );
-  }
+  if (!fs.existsSync(path.join(STATE_DIR, 'server.pid'))) throw ownershipError();
   const result = await reloadEngine(config, STATE_DIR, {
     ...engineDeps(config),
+    listening: () => engineListening(config.port),
     claim: claimGeneration,
-    stop: ownedStop(owner),
+    stop: ownedStop(() => {
+      const owner = speechServerPid(STATE_DIR, config.speech, config.port);
+      if (!owner) throw ownershipError();
+      return owner;
+    }),
   });
   if (!result.ok) throw new Error(result.message);
   console.log(result.message);
@@ -1857,10 +1856,10 @@ async function main(argv = process.argv.slice(2), own, guard) {
     return failed ? 1 : 0;
   }
   if (command === 'off') {
-    const owner = speechServerPid(STATE_DIR, config.speech, config.port);
+    const stop = ownedStop(() => speechServerPid(STATE_DIR, config.speech, config.port));
     if (
       await stopEngineAndWait(config, STATE_DIR, {
-        stop: (dir) => stopEngine(dir, { claim: claimGeneration, stop: ownedStop(owner) }),
+        stop: (dir) => stopEngine(dir, { claim: claimGeneration, stop }),
         up: () => engineListening(config.port),
       })
     ) {

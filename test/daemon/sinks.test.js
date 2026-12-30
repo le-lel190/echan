@@ -121,6 +121,19 @@ function recorder() {
 }
 
 describe('appSink', () => {
+  test('rejects an invalid sample rate before allocating the avatar lead', () => {
+    const app = fakeApp();
+    const sink = appSink({
+      socketPath: '/s',
+      log: () => {},
+      fallback: recorder,
+      request: app.request,
+      leadMs: 400,
+    });
+    expect(() => sink.play(Buffer.alloc(16), 96001)).toThrow(/rate/i);
+    expect(app.audio).toHaveLength(0);
+  });
+
   test('preserves a six-second output lead for slow devices', async () => {
     const app = fakeApp();
     const sink = appSink({

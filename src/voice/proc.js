@@ -27,6 +27,27 @@ export function sameSpeechProcess(recorded, actual) {
   return Boolean(recorded) && recorded === actual;
 }
 
+/** Accept canonical decimal port strings used by older configuration files.
+ * @param {unknown} value
+ */
+export function speechPort(value) {
+  const n = typeof value === 'string' && /^[1-9]\d{0,4}$/.test(value) ? Number(value) : value;
+  return typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 65535 ? n : null;
+}
+
+/** Look up the current server as part of the final PID check. Stopping earlier
+ * playback processes may take several seconds on Windows.
+ * @param {() => number | null} lookup
+ * @param {typeof stopRecorded} [stop]
+ * @returns {typeof stopRecorded}
+ */
+export function ownedStop(lookup, stop = stopRecorded) {
+  return (file, names) => {
+    if (path.basename(file) !== 'server.pid') return stop(file, names);
+    stop(file, names, { ours: (pid) => pid === lookup() });
+  };
+}
+
 const GENERATION_FILE = 'generation';
 
 /**
