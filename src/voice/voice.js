@@ -842,6 +842,10 @@ function updateVoiceTts(configPath, updater, files, guard, edit) {
         const next = updater(current);
         // Snapshot the edit under the same lock as the write, before probing the engine.
         if (edit) {
+          if (current.port !== undefined && speechPort(current.port) === null)
+            throw new Error(
+              'Invalid tts.port. Set a port from 1 to 65535 before switching voices.'
+            );
           edit.before = current;
           edit.after = next;
         }

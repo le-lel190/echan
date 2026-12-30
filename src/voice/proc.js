@@ -44,7 +44,7 @@ export function speechPort(value) {
 export function ownedStop(lookup, stop = stopRecorded) {
   return (file, names) => {
     if (path.basename(file) !== 'server.pid') return stop(file, names);
-    stop(file, names, { ours: (pid) => pid === lookup() });
+    stop(file, names, { ours: (pid) => pid === lookup(), keepOnFailure: true });
   };
 }
 
@@ -166,6 +166,7 @@ export function isOurProcess(pid, names, platform = process.platform, spawn = sp
  *   fs?: Pick<typeof fs, 'readFileSync' | 'rmSync'>,
  *   kill?: (pid: number) => void,
  *   ours?: (pid: number, names: string[]) => boolean,
+ *   keepOnFailure?: boolean,
  *   platform?: NodeJS.Platform,
  *   spawn?: typeof spawnSync,
  * }} [deps]
@@ -209,8 +210,11 @@ export function stopRecorded(file, names, deps = {}) {
       try {
         kill(/** @type {number} */ (pid));
       } catch {
-        // already gone
+        if (deps.keepOnFailure) return;
       }
+    } else if (deps.keepOnFailure) {
+      // A transient ownership lookup failure must not orphan a running engine.
+      return;
     }
   }
   files.rmSync(file, { force: true });

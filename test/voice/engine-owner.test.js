@@ -1,12 +1,52 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { expect, test, vi } from 'vitest';
+import { fresh } from '../support.js';
 import { reloadEngine, stopSpeechEngine } from '../../src/voice/voice.js';
 import { loadConfig } from '../../src/voice/config.js';
 import {
   ownedStop,
+  stopRecorded,
   speechPort,
   matchesSpeechServer,
   sameSpeechProcess,
 } from '../../src/voice/proc.js';
+
+test('a failed owner probe leaves the PID available for a later stop', () => {
+  const file = path.join(fresh(), 'server.pid');
+  writeFileSync(file, JSON.stringify({ pid: 321 }));
+  const kill = vi.fn();
+  const lookup = vi.fn().mockReturnValueOnce(null).mockReturnValue(321);
+  const stop = ownedStop(lookup, (file, names, deps) =>
+    stopRecorded(file, names, { ...deps, kill })
+  );
+  stop(file, { say: ['speech'] });
+  expect(kill).not.toHaveBeenCalled();
+  expect(existsSync(file)).toBe(true);
+  stop(file, { say: ['speech'] });
+  expect(kill).toHaveBeenCalledExactlyOnceWith(321);
+  expect(existsSync(file)).toBe(false);
+});
+
+test.each([
+  ['model', 'irodori-tts-mf'],
+  ['voice', 'echan-calm'],
+])('invalid port does not save a failed %s switch', (command, choice) => {
+  const home = fresh();
+  const file = path.join(home, 'config.json');
+  const tts = { port: 70000, voice: 'echan', model: 'irodori-tts-v5' };
+  writeFileSync(file, JSON.stringify({ tts }));
+  const result = spawnSync(process.execPath, ['src/voice/voice.js', command, choice], {
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 5000,
+    env: { ...process.env, ECHAN_HOME: home, ECHAN_VOICE_DIR: path.join(home, 'voice') },
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/port/i);
+  expect(JSON.parse(readFileSync(file, 'utf8')).tts).toEqual(tts);
+});
 
 test('a slow health check cannot release an occupied speech port during a switch', async () => {
   const config = loadConfig('unused', { read: () => '{}' });
