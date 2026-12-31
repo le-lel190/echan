@@ -51,7 +51,7 @@ import {
 } from '../src/shared/models.js';
 import { startApp } from '../src/daemon/app.js';
 import { install, uninstall } from '../install/index.js';
-import { dshHome, HARNESSES } from '../install/targets.js';
+import { dshHome, HARNESSES, piHome } from '../install/targets.js';
 import { recordClone, setup } from './setup.js';
 import { checkInstallTarget, download, installModel, packModel, pinnedModel } from './assets.js';
 import { assertModelSpelling } from '../src/tools/import-files.js';
@@ -119,13 +119,13 @@ copied out of it, such as the kyoten plugin)
 Setup
   setup [--voice-config <kyoten-voice config.json>]
                                   Record this clone, check what each mode needs (with Fix lines)
-  install [--harness claude,codex,agy,dsh] [--scope global|project] [--project <dir>] [--yes]
+  install [--pi | --harness claude,codex,agy,dsh,pi] [--scope global|project] [--project <dir>] [--yes]
                                   Add the echan hook and skills to each CLI (asks for the scope;
                                   every changed file is backed up first). In a kyoten workspace it
                                   warns first: use the kyoten plugin there (--yes installs anyway)
                                   Global scope detects an existing DSH home. In kyoten or before
                                   DSH setup, use --harness dsh --scope global
-  uninstall [--harness …] [--scope …] [--project <dir>]
+  uninstall [--pi | --harness …] [--scope …] [--project <dir>]
                                   Remove exactly what install added
   fetch [--model echan|emma] [--file <archive>] [--force]
                                   Install missing E-chan and Emma models, preserving the selection.
@@ -615,6 +615,7 @@ function detectHarnesses(home, env, scope) {
   if (existsSync(path.join(home, '.claude'))) found.push('claude');
   if (existsSync(env.CODEX_HOME ?? path.join(home, '.codex'))) found.push('codex');
   if (existsSync(path.join(home, '.gemini'))) found.push('agy');
+  if (existsSync(piHome(home, env))) found.push('pi');
   if (scope === 'global' && statSync(dshHome(home, env), { throwIfNoEntry: false })?.isDirectory())
     found.push('dsh');
   return found;
@@ -644,6 +645,7 @@ async function runInstall(args, deps, mode) {
     args,
     options: {
       harness: { type: 'string' },
+      pi: { type: 'boolean' },
       scope: { type: 'string' },
       project: { type: 'string' },
       yes: { type: 'boolean' },
@@ -652,10 +654,12 @@ async function runInstall(args, deps, mode) {
   /* c8 ignore next 2 -- the real home and folder */
   const home = deps.home ?? os.homedir();
   const cwd = deps.cwd ?? process.cwd();
-  const requested = values.harness?.split(',').map((h) => h.trim());
+  if (values.pi && values.harness !== undefined)
+    throw new UsageError('use --pi or --harness, not both');
+  const requested = values.pi ? ['pi'] : values.harness?.split(',').map((h) => h.trim());
   for (const h of requested ?? []) {
     if (!HARNESSES.includes(/** @type {any} */ (h)))
-      throw new UsageError(`unknown harness "${h}" (claude, codex, agy, dsh)`);
+      throw new UsageError(`unknown harness "${h}" (${HARNESSES.join(', ')})`);
   }
   const explicitDsh = values.harness === 'dsh';
   if (env.ECHAN_VIA_KYOTEN === '1' && !explicitDsh) {

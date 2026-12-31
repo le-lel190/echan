@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The echan hook for every CLI and for kyoten: hands the event to the echan daemon and exits.
-// `node hook.js --harness claude|codex|dsh|agy [--event stop|post_tool|pre_tool|approval|prompt]`, or under
+// `node hook.js --harness claude|codex|dsh|agy|pi [--event stop|post_tool|pre_tool|approval|prompt]`, or under
 // kyoten's dispatcher with its payload on stdin. Node builtins only, because kyoten copies this
 // folder alone. Fail-open: it never blocks the CLI, and with the daemon down it starts it
 // (detached) with the event in a private file instead of waiting for it. Silent, except that a
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 export const MAX_EVENT_BYTES = 2 * 1024 * 1024;
 export const MAX_INPUT = 8 * 1024 * 1024;
-const HARNESSES = ['claude', 'codex', 'dsh', 'agy'];
+const HARNESSES = ['claude', 'codex', 'dsh', 'agy', 'pi'];
 const EVENTS = ['stop', 'post_tool', 'pre_tool', 'approval'];
 const AUTH_TOKEN_RE = /^[0-9a-f]{64}$/;
 

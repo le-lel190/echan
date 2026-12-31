@@ -1,11 +1,11 @@
 /**
- * The harnesses a hook can run under (Claude Code, Codex, DSH, Antigravity CLI `agy`), and a
+ * The harnesses a hook can run under (Claude Code, Codex, DSH, Pi, Antigravity CLI `agy`), and a
  * reader for the newest matching line of a JSONL transcript.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const HARNESSES = /** @type {const} */ (['claude', 'codex', 'dsh', 'agy']);
+export const HARNESSES = /** @type {const} */ (['claude', 'codex', 'dsh', 'agy', 'pi']);
 /** Bytes read per step when scanning a transcript from its end. */
 export const TAIL_CHUNK_BYTES = 256 * 1024;
 /** Maximum total bytes scanned from the tail of a transcript file. */

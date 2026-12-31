@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, watch } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
+import { release } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -64,6 +65,11 @@ import { openSummarySettings } from './summary-window.js';
 import { showVoiceSetup } from './voice-setup-window.js';
 import { readCatalog, voiceChoices } from './voices.js';
 import { loadConfig, VOICE_LANGUAGES } from '../voice/config.js';
+
+// Chromium can block WebGL on WSL2, leaving only the transparent window. Set this before ready.
+if (process.platform === 'linux' && /microsoft.*wsl2/i.test(release())) {
+  app.commandLine.appendSwitch('ignore-gpu-blocklist');
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.join(HERE, '..');

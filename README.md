@@ -63,7 +63,7 @@ node cli/echan.js fetch          # install missing models (E-chan v2.3 and Emma)
 node cli/echan.js voice install  # speech.cpp engine via its official installer (skip if installed)
 node cli/echan.js setup          # checks each requirement, with Fix lines if anything is missing
 node cli/echan.js avatar on      # show the selected avatar (and/or: voice on)
-node cli/echan.js install        # hooks and skills for Claude Code, Codex, agy
+node cli/echan.js install        # detect installed agent CLIs, including Pi
 ```
 
 `fetch` installs E-chan (`model-v2.3`) and Emma (`v0.3.9`), skipping any installed models. It
@@ -242,6 +242,7 @@ pipes, authenticated with a per-user `auth.token` in the data folder. There is n
 ```bash
 node cli/echan.js install                 # asks: global (every project) or this project
 node cli/echan.js install --harness claude,codex --scope global
+node cli/echan.js install --pi --scope global  # Pi only; equivalent to --harness pi
 node cli/echan.js uninstall --scope global
 ```
 
@@ -251,6 +252,16 @@ node cli/echan.js uninstall --scope global
 | Codex       | `$CODEX_HOME/hooks.json`, `skills`            | `.codex/hooks.json`, `.agents/skills` (trust with `/hooks`) |
 | agy         | not offered yet                               | `.agents/hooks.json`, `.agents/skills`                      |
 | dsh         | `$DSH_HOME/cordis.patch.yml`                  | Use a [launch overlay](docs/voice.md)                       |
+| Pi          | `~/.pi/agent/extensions/echan.js`, `skills`   | `.pi/extensions/echan.js`, `.pi/skills`                     |
+
+For **Pi Coding Agent**, choose one scope, then run `/reload` in Pi. Project extensions
+load only in trusted projects. Set `PI_CODING_AGENT_DIR` if you use a custom agent directory.
+The extension uses Pi's `agent_settled` event (tested with Pi 1.12.0) to speak only the final
+reply after retries and follow-ups. It forwards tool names, success or failure, and assistant
+text, not thinking blocks, tool arguments or results. E-chan's avatar, voice, progress and
+control switches still apply. It does not launch a separate Pi model for summaries.
+Remove it with `node cli/echan.js uninstall --pi --scope global` (or `--scope project`)
+and `/reload`. The shared avatar and daemon stay running when a Pi session closes.
 
 Global `install` and `uninstall` automatically include DSH when `$DSH_HOME` (default
 `~/.dsh`) is an existing directory. Project scope skips DSH. To register the native

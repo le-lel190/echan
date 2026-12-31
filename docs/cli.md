@@ -70,13 +70,13 @@ copied out of it, such as the kyoten plugin)
 Setup
   setup [--voice-config <kyoten-voice config.json>]
                                   Record this clone, check what each mode needs (with Fix lines)
-  install [--harness claude,codex,agy,dsh] [--scope global|project] [--project <dir>] [--yes]
+  install [--pi | --harness claude,codex,agy,dsh,pi] [--scope global|project] [--project <dir>] [--yes]
                                   Add the echan hook and skills to each CLI (asks for the scope;
                                   every changed file is backed up first). In a kyoten workspace it
                                   warns first: use the kyoten plugin there (--yes installs anyway)
                                   Global scope detects an existing DSH home. In kyoten or before
                                   DSH setup, use --harness dsh --scope global
-  uninstall [--harness …] [--scope …] [--project <dir>]
+  uninstall [--pi | --harness …] [--scope …] [--project <dir>]
                                   Remove exactly what install added
   fetch [--model echan|emma] [--file <archive>] [--force]
                                   Install missing E-chan and Emma models, preserving the selection.

@@ -3,7 +3,14 @@
 import os from 'node:os';
 import path from 'node:path';
 
-export const HARNESSES = /** @type {const} */ (['claude', 'codex', 'agy', 'dsh']);
+export const HARNESSES = /** @type {const} */ (['claude', 'codex', 'agy', 'dsh', 'pi']);
+
+/** @param {string} home @param {NodeJS.ProcessEnv} env */
+export function piHome(home, env) {
+  return env.PI_CODING_AGENT_DIR?.trim()
+    ? path.resolve(env.PI_CODING_AGENT_DIR)
+    : path.join(home, '.pi', 'agent');
+}
 /** @typedef {(typeof HARNESSES)[number]} Harness */
 /** @typedef {'global' | 'project'} Scope */
 
@@ -26,7 +33,7 @@ export function dshHome(home, env) {
  * The files one CLI reads at one scope, or a reason it cannot be installed there.
  * @param {Harness} harness @param {Scope} scope
  * @param {{ project: string, home?: string, env?: NodeJS.ProcessEnv }} ctx
- * @returns {Target | {format:'dsh',hooksFile:string} | { refused: string }}
+ * @returns {Target | {format:'pi',hooksFile:string,skillsDir:string} | {format:'dsh',hooksFile:string} | { refused: string }}
  */
 export function target(harness, scope, { project, home = os.homedir(), env = process.env }) {
   // Claude Code and Codex: PermissionRequest asks for the user's approval of a tool call.
@@ -96,6 +103,14 @@ export function target(harness, scope, { project, home = os.homedir(), env = pro
         pre_tool: 'PreToolUse',
         prompt: 'PreInvocation',
       },
+    };
+  }
+  if (harness === 'pi') {
+    const root = scope === 'global' ? piHome(home, env) : path.join(project, '.pi');
+    return {
+      format: 'pi',
+      hooksFile: path.join(root, 'extensions', 'echan.js'),
+      skillsDir: path.join(root, 'skills'),
     };
   }
   if (scope !== 'global')
